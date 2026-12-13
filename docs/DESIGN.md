@@ -1,6 +1,6 @@
 # cake-control 总体设计（W-01）
 
-> 状态：设计评审稿，待协调者验收。
+> 状态：W-01 已验收（docs light-accept），W-02 起作为实现基线。
 > 对应 issue：`medivhc/cake-control#1`（W-01 设计评审）。
 > 日期：2026-12-12。
 > 基线：
@@ -374,6 +374,10 @@ platform          → config
 control           → store, reconcile, dataplane, autorate, api/v1
 cmd/*             → 上述全部
 ```
+
+> 实现注记（W-02）：§4.5 的 `Compiled.Program` 指向 `rules.Program`，与
+> 本节 `rules → policy` 会形成 import 环；实现取 `rules → api/v1`、
+> `policy → rules`，对外签名不变。详见 `docs/ENGINEERING.md` §3。
 
 关键约束：
 

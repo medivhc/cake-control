@@ -1,0 +1,8 @@
+/bin/
+/dist/
+/out/
+*.db
+*.db-shm
+*.db-wal
+*.test
+.DS_Store
