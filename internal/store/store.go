@@ -10,6 +10,12 @@ import (
 // ErrNotImplemented 表示该 Store 方法尚未实现（W-10）。
 var ErrNotImplemented = errors.New("store: not implemented")
 
+// ErrNotFound 表示策略、revision 或 active_state 不存在。
+var ErrNotFound = errors.New("store: not found")
+
+// ErrStaleGeneration 表示要标记的代际已被更新或从未存在。
+var ErrStaleGeneration = errors.New("store: stale generation")
+
 // Store 是 W-01 定义的最小持久化接口。见 docs/DESIGN.md §5.3。
 type Store interface {
 	Migrate(ctx context.Context) error

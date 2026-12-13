@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -55,3 +56,19 @@ func (c *Chain) Append(e Entry) Entry {
 
 // Last 返回链尾哈希。
 func (c *Chain) Last() string { return c.last }
+
+// VerifyChain 校验一组按时间升序排列的审计条目是否从 prev 开始正确链接。
+// 任一条目的 prev_hash 或 hash 不匹配时返回错误，用于导出/备份自检。
+func VerifyChain(prev string, entries []Entry) error {
+	chain := NewChain(prev)
+	for i, e := range entries {
+		if e.PrevHash != chain.Last() {
+			return fmt.Errorf("audit: entry %d prev_hash = %q, want %q", i, e.PrevHash, chain.Last())
+		}
+		got := chain.Append(e)
+		if got.Hash != e.Hash {
+			return fmt.Errorf("audit: entry %d hash = %q, want %q", i, e.Hash, got.Hash)
+		}
+	}
+	return nil
+}
