@@ -537,3 +537,59 @@ func appendAuditTx(ctx context.Context, tx dbtx, e AuditEntry) error {
 	}
 	return nil
 }
+
+// ListEvents 返回最近事件，按 id 倒序。
+func (s *SQLite) ListEvents(ctx context.Context, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, ts_ms, severity, code, message,
+		COALESCE(link_id, ''), detail_json FROM events ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list events: %w", err)
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var (
+			e  Event
+			ts int64
+		)
+		if err := rows.Scan(&e.ID, &ts, &e.Severity, &e.Code, &e.Message, &e.LinkID, &e.DetailJSON); err != nil {
+			return nil, err
+		}
+		e.At = fromMS(ts)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ListAutorate 返回所有已持久化的 autorate 状态。
+func (s *SQLite) ListAutorate(ctx context.Context) ([]AutorateState, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT link_id, tin, mode, state, rate_bps,
+		min_bps, max_bps, peak_bps, base_delay_ns, peak_delay_ns, target_ns,
+		interval_ns, last_change_ms, updated_at_ms FROM autorate_state ORDER BY link_id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list autorate: %w", err)
+	}
+	defer rows.Close()
+	var out []AutorateState
+	for rows.Next() {
+		var (
+			st                AutorateState
+			lastMS, updatedMS int64
+		)
+		if err := rows.Scan(&st.LinkID, &st.Tin, &st.Mode, &st.State, &st.RateBps,
+			&st.MinBps, &st.MaxBps, &st.PeakBps, &st.BaseDelayNS, &st.PeakDelayNS,
+			&st.TargetNS, &st.IntervalNS, &lastMS, &updatedMS); err != nil {
+			return nil, err
+		}
+		st.LastChange = fromMS(lastMS)
+		st.UpdatedAt = fromMS(updatedMS)
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
