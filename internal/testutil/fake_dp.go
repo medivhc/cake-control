@@ -16,7 +16,6 @@ type FakeDataPlane struct {
 	name      string
 	caps      apiv1.Capabilities
 	applyFunc func(context.Context, dataplane.ApplyRequest) (dataplane.ApplyResult, error)
-	applyErr  error
 	snapshot  dataplane.Snapshot
 	applied   []dataplane.ApplyRequest
 	closed    bool
@@ -77,12 +76,8 @@ func (f *FakeDataPlane) Apply(ctx context.Context, req dataplane.ApplyRequest) (
 		return dataplane.ApplyResult{}, errors.New("testutil: closed")
 	}
 	fn := f.applyFunc
-	applyErr := f.applyErr
 	f.mu.Unlock()
 
-	if applyErr != nil {
-		return dataplane.ApplyResult{}, applyErr
-	}
 	if fn != nil {
 		res, err := fn(ctx, req)
 		if err != nil {
@@ -121,13 +116,6 @@ func (f *FakeDataPlane) Close() error {
 	defer f.mu.Unlock()
 	f.closed = true
 	return nil
-}
-
-// SetApplyError 让后续 Apply 返回固定错误；nil 清除。
-func (f *FakeDataPlane) SetApplyError(err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.applyErr = err
 }
 
 // Applied 返回已接受的 apply 请求副本。

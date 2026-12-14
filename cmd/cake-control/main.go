@@ -1,7 +1,7 @@
 // Command cake-control 是 Linux daemon / Windows Service 的入口。
 //
-// 当前装配 config → control.Controller → 信号等待；server/telemetry/
-// platform service 与本地 socket 认证的正式接入在 W-14。见 docs/DESIGN.md §9.5。
+// W-02 只装配 config → control.Controller → 信号等待；server/telemetry/
+// platform service 的正式接入在 W-11/W-14。见 docs/DESIGN.md §9.5。
 package main
 
 import (
@@ -74,7 +74,7 @@ func run(args []string) int {
 		slog.Error("start controller", "err", err)
 		return 1
 	}
-	// TODO(W-14): 启动 platform.Service + server；认证完成前不暴露本地 socket。
+	// TODO(W-11/W-14): 启动 platform.Service + server；当前只保持进程存活。
 	<-ctx.Done()
 	return 0
 }

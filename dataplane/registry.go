@@ -20,7 +20,7 @@ type SupervisorState struct {
 }
 
 // Supervisor 负责单个数据面的连接、重连与健康检查。
-// TODO(W-14): 实现退避重连、hello/describe 对账与事件发布。
+// TODO(W-11): 实现退避重连、hello/describe 对账与事件发布。
 type Supervisor interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error

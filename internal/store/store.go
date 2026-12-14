@@ -27,14 +27,11 @@ type Store interface {
 	GetRevision(ctx context.Context, id string, rev int64) (policy.Document, error)
 	ListRevisions(ctx context.Context, id string) ([]RevisionSummary, error)
 	Audit(ctx context.Context, filter AuditFilter) ([]AuditEntry, error)
-	ListEvents(ctx context.Context, limit int) ([]Event, error)
-	ListAutorate(ctx context.Context) ([]AutorateState, error)
 
 	SaveRevision(ctx context.Context, doc policy.Document, actor string) (Revision, error)
 	Activate(ctx context.Context, id string, rev int64, actor string) (Generation, error)
 	MarkApplied(ctx context.Context, gen uint64, hash string, status Status, errMsg string) error
 	MarkDegraded(ctx context.Context, gen uint64, errMsg string) error
-	MarkFailed(ctx context.Context, gen uint64, errMsg string) error
 
 	SaveAutorate(ctx context.Context, st AutorateState) error
 	AppendSample(ctx context.Context, s Sample) error

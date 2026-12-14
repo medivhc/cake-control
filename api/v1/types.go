@@ -1,13 +1,5 @@
 package apiv1
 
-import (
-	"errors"
-	"fmt"
-)
-
-// ProtoVersion 是数据面控制协议版本；不兼容变更升到 2。
-const ProtoVersion = 1
-
 // APIVersion 是当前对外 wire 版本；不兼容变更必须升到 /v2。
 // 见 docs/DESIGN.md §10.1。
 const APIVersion = "cake-control/v1"
@@ -168,37 +160,4 @@ type Capabilities struct {
 	TinOrder    []uint8  `json:"tin_order,omitempty"`
 	MaxRateBps  uint64   `json:"max_rate_bps,omitempty"`
 	Limitations []string `json:"limitations,omitempty"`
-}
-
-// Validate 校验数据面协商结果；proto 不兼容时返回错误。
-func (c Capabilities) Validate() error {
-	if c.Name == "" {
-		return errors.New("capabilities.name is empty")
-	}
-	if c.Proto != ProtoVersion {
-		return fmt.Errorf("capabilities.proto %d, want %d", c.Proto, ProtoVersion)
-	}
-	if c.Tins < 0 {
-		return errors.New("capabilities.tins is negative")
-	}
-	if c.Tins > 0 && c.TinOrder != nil {
-		seen := make([]bool, c.Tins)
-		for _, tin := range c.TinOrder {
-			if int(tin) >= c.Tins || seen[tin] {
-				return fmt.Errorf("capabilities.tin_order is not a permutation of 0..%d", c.Tins-1)
-			}
-			seen[tin] = true
-		}
-	}
-	return nil
-}
-
-// HasFeature 按能力位判断，不做名称假设。
-func (c Capabilities) HasFeature(name string) bool {
-	for _, f := range c.Features {
-		if f == name {
-			return true
-		}
-	}
-	return false
 }

@@ -35,7 +35,7 @@ func run(args []string) int {
 		fmt.Printf("cakectl %s (%s)\n", version.Version, version.Commit)
 		return exitOK
 	case "state", "link", "autorate", "stats", "events", "audit", "doctor", "db", "policy":
-		fmt.Fprintf(os.Stderr, "cakectl: %q 依赖 W-14 的本地客户端接线，尚未实现\n", args[0])
+		fmt.Fprintf(os.Stderr, "cakectl: W-11: %q 尚未实现\n", args[0])
 		return exitFailed
 	default:
 		fmt.Fprintf(os.Stderr, "cakectl: 未知命令 %q\n", args[0])

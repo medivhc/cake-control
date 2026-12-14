@@ -3,11 +3,13 @@ package tuncake
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	apiv1 "github.com/medivhc/cake-control/api/v1"
 	public "github.com/medivhc/cake-control/dataplane"
 )
+
+// ErrNotImplemented 表示 W-11 尚未实现。
+var ErrNotImplemented = errors.New("tuncake: W-11 not implemented")
 
 // Engine 是 tun-cake 公共 facade 的最小形状。
 // 宿主（fwdstack/Android）负责构造并注入，cake-control 不 import internal。
@@ -34,36 +36,15 @@ func (p *InProc) Capabilities(ctx context.Context) (apiv1.Capabilities, error) {
 	if p == nil || p.engine == nil {
 		return apiv1.Capabilities{}, errors.New("tuncake: nil engine")
 	}
-	caps, err := p.engine.Capabilities(ctx)
-	if err != nil {
-		return apiv1.Capabilities{}, err
-	}
-	if err := caps.Validate(); err != nil {
-		return apiv1.Capabilities{}, fmt.Errorf("%w: %v", public.ErrUnsupported, err)
-	}
-	return caps, nil
+	return p.engine.Capabilities(ctx)
 }
 
-// Apply 实现 dataplane.DataPlane；DTO 校验与代际校验统一在适配层完成。
+// Apply 实现 dataplane.DataPlane；DTO→tun-cake Config 的映射在 W-11。
 func (p *InProc) Apply(ctx context.Context, req public.ApplyRequest) (public.ApplyResult, error) {
 	if p == nil || p.engine == nil {
 		return public.ApplyResult{}, errors.New("tuncake: nil engine")
 	}
-	if err := req.Validate(); err != nil {
-		return public.ApplyResult{}, err
-	}
-	res, err := p.engine.Apply(ctx, req)
-	if err != nil {
-		return res, err
-	}
-	if !res.Accepted {
-		return res, fmt.Errorf("%w: engine rejected the config", public.ErrRejected)
-	}
-	if res.AppliedGeneration != 0 && res.AppliedGeneration != req.Generation {
-		return res, fmt.Errorf("%w: engine applied generation %d, want %d",
-			public.ErrConflict, res.AppliedGeneration, req.Generation)
-	}
-	return res, nil
+	return p.engine.Apply(ctx, req)
 }
 
 // Snapshot 实现 dataplane.DataPlane。

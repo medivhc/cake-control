@@ -282,34 +282,3 @@ func (s *SQLite) MarkDegraded(ctx context.Context, gen uint64, errMsg string) er
 	}
 	return nil
 }
-
-// MarkFailed 记录不可自动恢复的失败；generation 必须仍然存在。
-func (s *SQLite) MarkFailed(ctx context.Context, gen uint64, errMsg string) error {
-	now := time.Now()
-	err := s.withImmediateTx(ctx, func(tx dbtx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE active_state SET
-			status = ?, last_error = ?, updated_at_ms = ?
-			WHERE singleton = 1 AND generation = ?`,
-			StatusFailed, errMsg, now.UnixMilli(), gen)
-		if err != nil {
-			return fmt.Errorf("update failed state: %w", err)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return fmt.Errorf("%w: generation %d", ErrStaleGeneration, gen)
-		}
-		return appendAuditTx(ctx, tx, AuditEntry{
-			At:         now,
-			Actor:      "system",
-			Action:     "policy.failed",
-			ObjectType: "generation",
-			ObjectID:   fmt.Sprint(gen),
-			Generation: gen,
-			Result:     string(StatusFailed),
-			DetailJSON: detailJSON(map[string]string{"error": errMsg}),
-		})
-	})
-	if err != nil {
-		return fmt.Errorf("store: mark failed: %w", err)
-	}
-	return nil
-}

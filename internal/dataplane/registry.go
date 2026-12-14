@@ -71,7 +71,7 @@ func (r *Registry) Close() error {
 }
 
 // Supervisor 管理单个数据面的 hello/重连/健康状态。
-// TODO(W-14): 指数退避重连、describe 对账、事件发布。
+// TODO(W-11): 指数退避重连、describe 对账、事件发布。
 type Supervisor struct {
 	dp    public.DataPlane
 	clock clock.Clock
@@ -90,7 +90,7 @@ func NewSupervisor(c clock.Clock, dp public.DataPlane) *Supervisor {
 }
 
 // Start 执行一次 hello 并记录能力。
-// TODO(W-14): 后台重连循环与订阅。
+// TODO(W-11): 后台重连循环与订阅。
 func (s *Supervisor) Start(ctx context.Context) error {
 	if s.dp == nil {
 		return errors.New("dataplane: supervisor has no dataplane")
