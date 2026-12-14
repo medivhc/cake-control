@@ -23,6 +23,8 @@ type CompiledRule struct {
 	Priority int
 	Match    CompiledMatch
 	Action   apiv1.Action
+	// FwMark 是按当前 tin_order 逆映射后的 fwmark；0 表示未设置。
+	FwMark uint32
 }
 
 // CompiledMatch 是规范化后的匹配条件。
