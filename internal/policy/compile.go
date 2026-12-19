@@ -242,7 +242,11 @@ func compileRules(diags *[]Diagnostic, doc Document, orderCache map[string][]uin
 			Action: action,
 			FwMark: fwmark,
 		}
-		cands = append(cands, candidate{rule: cr, spec: matchSpecificity(r.Match), key: matchKey(r.Match) + "\x00" + actionKey(action)})
+		cands = append(cands, candidate{
+			rule: cr,
+			spec: rules.Specificity(cr.Match),
+			key:  canonicalKey(cr.Match) + "\x00" + actionKey(action),
+		})
 	}
 
 	sort.SliceStable(cands, func(i, j int) bool {
@@ -266,6 +270,14 @@ func compileRules(diags *[]Diagnostic, doc Document, orderCache map[string][]uin
 		out = append(out, c.rule)
 	}
 	return out
+}
+
+func canonicalKey(v any) string {
+	data, err := apiv1.CanonicalJSON(v)
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 func actionFwMark(a Action, mode string, order []uint8) (uint32, error) {

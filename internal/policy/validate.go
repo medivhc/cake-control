@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	apiv1 "github.com/medivhc/cake-control/api/v1"
+	"github.com/medivhc/cake-control/internal/rules"
 )
 
 var documentIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -98,6 +99,18 @@ func Validate(doc Document, caps Capabilities) []Diagnostic {
 			addErr("rule.priority", path+"/priority", "priority %d is outside [-100000,100000]", r.Priority)
 		}
 		validateMatch(&diags, doc, declaredLinks, path+"/match", r.Match)
+		if len(r.Match.Protocols) > 0 && len(r.Match.Ports) > 0 && !portProtocolCompatible(r.Match.Ports, r.Match.Protocols) {
+			addWarn("rule.protocol_port_mismatch", path+"/match/ports",
+				"ports[].proto does not intersect protocols; the rule can never match a port")
+		}
+		// DESIGN §8.3：静态 CIDR 默认模式下 domain-only 规则需要 DNS observer。
+		// 兼容既有契约：未声明数据面能力的空 caps 不告警；显式数据面能力
+		// 未提供 dns-observer 时给 warning（非阻断，运行期按 dns_miss 降级）。
+		if ruleEnabled(r) && len(r.Match.Domains) > 0 && len(r.Match.CIDRs) == 0 &&
+			caps.Name != "" && !caps.HasFeature("dns-observer") && !caps.HasFeature("dns_observer") {
+			addWarn("domain.requires_dns_observer", path+"/match/domains",
+				"domain rule has no cidrs and dataplane %q does not advertise dns-observer; rule is skipped until DNS mappings are observed", caps.Name)
+		}
 		totalCIDRs += len(r.Match.CIDRs)
 		totalDomains += len(r.Match.Domains)
 
@@ -116,6 +129,8 @@ func Validate(doc Document, caps Capabilities) []Diagnostic {
 		seenMatch[key] = actionKey(r.Action)
 	}
 
+	// DESIGN §4.4.6：被更高优先级且 match 为超集的规则完全覆盖时给 warning。
+	detectShadows(&diags, doc)
 	if len(doc.Rules) > 10000 {
 		addErr("policy.too_many_rules", "/rules", "document has %d rules, limit is 10000", len(doc.Rules))
 	}
@@ -417,16 +432,20 @@ func validDomain(s string) error {
 	if s == "" {
 		return fmt.Errorf("domain is empty")
 	}
-	if len(s) > 253 {
+	norm, err := rules.NormalizeDomain(s)
+	if err != nil {
+		return err
+	}
+	if len(norm) > 253 {
 		return fmt.Errorf("domain %q is longer than 253 bytes", s)
 	}
-	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+	if strings.HasPrefix(norm, ".") || strings.HasSuffix(norm, ".") || strings.Contains(norm, "..") {
 		return fmt.Errorf("domain %q has an empty label", s)
 	}
-	if strings.ContainsAny(s, "*/ \t\r\n") {
+	if strings.ContainsAny(norm, "*/ \t\r\n") {
 		return fmt.Errorf("domain %q contains a forbidden character", s)
 	}
-	for _, label := range strings.Split(s, ".") {
+	for _, label := range strings.Split(norm, ".") {
 		if len(label) == 0 || len(label) > 63 {
 			return fmt.Errorf("domain %q has a label outside 1..63 bytes", s)
 		}
@@ -440,4 +459,198 @@ func validDomain(s string) error {
 		}
 	}
 	return nil
+}
+
+func portProtocolCompatible(ports []PortRange, protocols []string) bool {
+	protoSet := make(map[string]bool, len(protocols))
+	for _, p := range protocols {
+		protoSet[strings.ToLower(p)] = true
+	}
+	hasTransport := protoSet["tcp"] || protoSet["udp"]
+	for _, p := range ports {
+		switch strings.ToLower(p.Proto) {
+		case "any":
+			if hasTransport {
+				return true
+			}
+		case "tcp", "udp":
+			if protoSet[strings.ToLower(p.Proto)] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func detectShadows(diags *[]Diagnostic, doc Document) {
+	for i, target := range doc.Rules {
+		if !ruleEnabled(target) {
+			continue
+		}
+		coverIdx := -1
+		coverPriority := 0
+		coverSpec := 0
+		coverID := ""
+		for j, h := range doc.Rules {
+			if i == j || !ruleEnabled(h) {
+				continue
+			}
+			if h.Priority <= target.Priority {
+				continue
+			}
+			if !matchCovers(h.Match, target.Match) {
+				continue
+			}
+			spec := matchSpecificity(h.Match)
+			if coverIdx < 0 || h.Priority > coverPriority ||
+				(h.Priority == coverPriority && spec > coverSpec) ||
+				(h.Priority == coverPriority && spec == coverSpec && h.ID < coverID) {
+				coverIdx = j
+				coverPriority = h.Priority
+				coverSpec = spec
+				coverID = h.ID
+			}
+		}
+		if coverIdx >= 0 {
+			*diags = addDiagnostic(*diags, "warning", "rule.shadowed", fmt.Sprintf("/rules/%d", i),
+				fmt.Sprintf("rule %q is fully shadowed by higher-priority rule %q", target.ID, doc.Rules[coverIdx].ID))
+		}
+	}
+}
+
+func ruleEnabled(r Rule) bool { return r.Enabled == nil || *r.Enabled }
+
+// matchCovers reports whether every flow matching narrow also matches wide.
+func matchCovers(wide, narrow Match) bool {
+	if len(wide.Apps) > 0 {
+		if len(narrow.Apps) == 0 {
+			return false
+		}
+		set := make(map[string]bool, len(wide.Apps))
+		for _, a := range wide.Apps {
+			set[a] = true
+		}
+		for _, a := range narrow.Apps {
+			if !set[a] {
+				return false
+			}
+		}
+	}
+	if len(wide.Domains) > 0 {
+		if len(narrow.Domains) == 0 {
+			return false
+		}
+		for _, nd := range narrow.Domains {
+			covered := false
+			for _, wd := range wide.Domains {
+				if rules.DomainSuffixMatch(wd, nd) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return false
+			}
+		}
+	}
+	if len(wide.CIDRs) > 0 {
+		if len(narrow.CIDRs) == 0 {
+			return false
+		}
+		for _, nc := range narrow.CIDRs {
+			np, err := netip.ParsePrefix(nc)
+			if err != nil {
+				return false
+			}
+			np = np.Masked()
+			covered := false
+			for _, wc := range wide.CIDRs {
+				wp, err := netip.ParsePrefix(wc)
+				if err != nil {
+					continue
+				}
+				wp = wp.Masked()
+				if wp.Addr().BitLen() != np.Addr().BitLen() {
+					continue
+				}
+				if wp.Bits() <= np.Bits() && wp.Contains(np.Addr()) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return false
+			}
+		}
+	}
+	if len(wide.Ports) > 0 {
+		if len(narrow.Ports) == 0 {
+			return false
+		}
+		for _, np := range narrow.Ports {
+			covered := false
+			for _, wp := range wide.Ports {
+				if portRangeCovers(wp, np) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return false
+			}
+		}
+	}
+	if len(wide.Protocols) > 0 {
+		if len(narrow.Protocols) == 0 {
+			return false
+		}
+		set := make(map[string]bool, len(wide.Protocols))
+		for _, p := range wide.Protocols {
+			set[strings.ToLower(p)] = true
+		}
+		for _, p := range narrow.Protocols {
+			if !set[strings.ToLower(p)] {
+				return false
+			}
+		}
+	}
+	if len(wide.DSCP) > 0 {
+		if len(narrow.DSCP) == 0 {
+			return false
+		}
+		set := make(map[uint8]bool, len(wide.DSCP))
+		for _, d := range wide.DSCP {
+			set[d] = true
+		}
+		for _, d := range narrow.DSCP {
+			if !set[d] {
+				return false
+			}
+		}
+	}
+	if wide.Direction != "" && wide.Direction != narrow.Direction {
+		return false
+	}
+	if wide.Link != "" && wide.Link != narrow.Link {
+		return false
+	}
+	return true
+}
+
+func protoRangeCovers(wide, narrow string) bool {
+	wide, narrow = strings.ToLower(wide), strings.ToLower(narrow)
+	if wide == "" || wide == "any" {
+		return true
+	}
+	if narrow == "" || narrow == "any" {
+		return false
+	}
+	return wide == narrow
+}
+
+func portRangeCovers(wide, narrow PortRange) bool {
+	if !protoRangeCovers(wide.Proto, narrow.Proto) {
+		return false
+	}
+	return wide.From <= narrow.From && wide.To >= narrow.To
 }

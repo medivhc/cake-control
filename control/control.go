@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/medivhc/cake-control/internal/event"
 	"github.com/medivhc/cake-control/internal/policy"
 	"github.com/medivhc/cake-control/internal/reconcile"
+	"github.com/medivhc/cake-control/internal/rules"
 	"github.com/medivhc/cake-control/internal/store"
 )
 
@@ -57,6 +59,9 @@ type Controller struct {
 	bgMu     sync.Mutex
 	arCancel context.CancelFunc
 	arWG     sync.WaitGroup
+
+	rulesMu sync.RWMutex
+	program *rules.Program
 }
 
 type arLastState struct {
@@ -855,6 +860,7 @@ func (c *Controller) ActivatePolicy(ctx context.Context, id string, rev int64) (
 	if err != nil {
 		return apiv1.ApplyResult{APIVersion: apiv1.APIVersion, ID: id, Revision: rev}, err
 	}
+	c.setProgram(compiled.Program)
 	c.syncAutoratePolicies(ctx, doc, compiled, c.clock.Now())
 	out := apiv1.ApplyResult{
 		APIVersion: apiv1.APIVersion,
@@ -869,6 +875,12 @@ func (c *Controller) ActivatePolicy(ctx context.Context, id string, rev int64) (
 	if c.dataplane == nil {
 		out.Warnings = append(out.Warnings, "no dataplane configured; activation recorded but not applied")
 		return out, nil
+	}
+	if len(compiled.Program.Rules) > 0 &&
+		!caps.HasFeature("flow-rules") && !caps.HasFeature("rules") {
+		out.Warnings = append(out.Warnings, fmt.Sprintf(
+			"dataplane %q does not advertise flow-rules; %d compiled rule(s) remain control-plane only and are not enforced on traffic",
+			c.dataplane.Name(), len(compiled.Program.Rules)))
 	}
 
 	plan := reconcile.Plan{Generation: uint64(gen), Hash: out.Hash}
@@ -925,6 +937,48 @@ func (c *Controller) ActivatePolicy(ctx context.Context, id string, rev int64) (
 	out.AppliedGeneration = st.AppliedGeneration
 	out.RequiresRestart = st.RequiresRestart
 	return out, nil
+}
+
+func (c *Controller) setProgram(p *rules.Program) {
+	c.rulesMu.Lock()
+	c.program = p
+	c.rulesMu.Unlock()
+}
+
+// ObserveDNS 把 DNS 应答写入当前 active 规则程序的 domain→IP 表。
+// 没有 active 程序时返回 false；映射变化会推进 RulesEpoch。
+func (c *Controller) ObserveDNS(qname string, addrs []netip.Addr, ttl time.Duration) bool {
+	c.rulesMu.RLock()
+	p := c.program
+	c.rulesMu.RUnlock()
+	if p == nil {
+		return false
+	}
+	p.Observe(qname, addrs, ttl)
+	return true
+}
+
+// RulesEpoch 返回当前规则程序 + DNS 映射 epoch；尚无程序时为 0。
+func (c *Controller) RulesEpoch() uint64 {
+	c.rulesMu.RLock()
+	p := c.program
+	c.rulesMu.RUnlock()
+	if p == nil {
+		return 0
+	}
+	return p.RulesEpoch()
+}
+
+// RuleMissCounts 返回当前程序累计的 owner_miss / dns_miss。
+func (c *Controller) RuleMissCounts() (ownerMiss, dnsMiss uint64) {
+	c.rulesMu.RLock()
+	p := c.program
+	c.rulesMu.RUnlock()
+	if p == nil {
+		return 0, 0
+	}
+	st := p.Stats()
+	return st.OwnerMiss, st.DNSMiss
 }
 
 // RollbackPolicy 激活当前 active revision 之前最近的 revision。

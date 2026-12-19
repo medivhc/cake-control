@@ -71,6 +71,37 @@ generation，并返回 warning，不伪造 `applied`。
 - 缺少 `autorate-ingress` 能力或数据面不是 tun-cake 时返回明确的
   `ErrUnsupported` 与 `autorate.unsupported` 事件，不做假成功、不改速率。
 
+## 分流规则（W-13）
+
+W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校验、编译并
+随策略 revision 保存，网络 API 与认证边界不变。
+
+- **规则全序**：按 `(priority DESC, specificity DESC, id ASC)` 排序，先匹配
+  先赢；同一规则内不同维度 AND、同一维度多值 OR。specificity 由
+  `internal/rules.Specificity` 与编译排序共用，避免两处公式漂移。
+- **domain**：编译/校验时规范化为小写 ASCII/IDNA（非 ASCII 标签 RFC 3492
+  punycode）、去掉单个末尾根点；只做标签边界后缀匹配（`example.com` 匹配
+  `a.example.com`，不匹配 `notexample.com`）。无 `*`、`/`、空白或非法标签。
+- **诊断**（warning 不阻断激活）：
+  - `rule.duplicate_match`：归一化 match 相同且 action 不同；
+  - `rule.shadowed`：被更高 priority 且 match 为超集的规则完全覆盖；
+  - `rule.protocol_port_mismatch`：`protocols` 与 `ports[].proto` 无交集；
+  - `domain.requires_dns_observer`：domain-only 规则且显式数据面能力未声明
+    `dns-observer`。空 `Capabilities`（能力未知）保持既有零诊断契约，不告警；
+    实际运行期无解析证据时跳过 domain 维度并计数 `dns_miss`。
+- **降级与下发**：
+  - 数据面未声明 `flow-rules`/`rules` 时，`activate` 返回 warning：编译后的
+    规则仅保留在控制面，不宣称已在线执行；`fwdstack` 仍是
+    `render-only`/`requires_restart`，不伪造运行期规则表热更新；
+  - 平台 owner 不可用或查不到时跳过 app 维度（仅 app 的规则不命中），
+    `owner_miss` 可观测，CIDR/domain/port 规则继续按优先级匹配；
+  - `fwmark → tin` 使用编译时 `tin_order[fwmark-1]`；诊断/契约测试可经
+    `rules.FwMarkToTin` 校验。
+- **控制面内部接口**（非 HTTP）：`Controller.ObserveDNS`、
+  `Controller.RulesEpoch`、`Controller.RuleMissCounts`；DNS TTL 钳制
+  `[30s, 1h]`，每 set 100k / 全局 500k IP，LRU 淘汰，过期清理，NXDOMAIN
+  清空绑定，映射变化推进 `rules_epoch`。
+
 ## 数据面控制协议（tun-cake）
 
 - Unix socket `/run/tun-cake/admin.sock`，权限 `0600`；单行 JSON，最大 1 MiB；
