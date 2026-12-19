@@ -19,6 +19,7 @@ import (
 	"github.com/medivhc/cake-control/internal/autorate"
 	"github.com/medivhc/cake-control/internal/config"
 	dpreg "github.com/medivhc/cake-control/internal/dataplane"
+	"github.com/medivhc/cake-control/internal/event"
 	"github.com/medivhc/cake-control/internal/policy"
 	"github.com/medivhc/cake-control/internal/reconcile"
 	"github.com/medivhc/cake-control/internal/store"
@@ -47,6 +48,11 @@ type Deps struct {
 	Registry  *dpreg.Registry
 	Activator Activator
 	Autorate  AutorateSetter
+	// Events 是进程内事件总线；GET /v1/events?stream=1 用它推送实时事件。
+	// nil 时 SSE 仍可回放持久化事件，只是不再收到实时推送。
+	Events *event.Bus
+	// SSEKeepAlive 覆盖 SSE 心跳间隔（默认 15s）；<=0 使用默认值。
+	SSEKeepAlive time.Duration
 }
 
 // Server 是控制面 HTTP 服务。
@@ -92,6 +98,13 @@ func (r *statusRecorder) WriteHeader(code int) {
 
 // Unwrap 让 http.ResponseController 能访问底层 ResponseWriter（Flush/Hijack）。
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// Flush 透传 http.Flusher，供 SSE 流式响应使用。
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
 
 // Serve 在 listener 上提供服务，ctx 取消时优雅关闭。
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
@@ -745,6 +758,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if wantsEventStream(r) {
+		s.handleEventsStream(w, r)
+		return
+	}
 	if s.deps.Store == nil {
 		writeProblem(w, http.StatusServiceUnavailable, unavailableProblem(r, "store is not wired"))
 		return

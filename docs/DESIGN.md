@@ -12,7 +12,7 @@
 >   `cobalt_should_drop()`；
 > - RFC 8289（CoDel）、RFC 8290（FQ-CoDel）与 CoDel 原论文。
 >
-> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-18 实现以本文的接口、不变量
+> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-19 实现以本文的接口、不变量
 > 与验收口径为准。若实现时发现与 tun-cake / fwdstack 的真实语义冲突，以源码
 > 语义为准，并在进度中提出修订，不得静默改变契约。
 
@@ -1903,11 +1903,18 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
 | POST | `/v1/autorate/{link}` | `{"mode":"off / cake-ingress / codel / hybrid"}` |
 | GET | `/v1/stats` | 聚合统计（可 `?window=1m`；非法/非正 duration 返回 `400 stats.invalid_window`） |
 | GET | `/metrics`、`/v1/metrics` | Prometheus 文本指标（`text/plain; version=0.0.4`；设计 §11.1） |
-| GET | `/v1/events` | 最近事件（或 SSE `?stream=1`） |
+| GET | `/v1/events` | 最近事件（`?limit=` 默认 100/上限 1000）；`?stream=1` 或 `Accept: text/event-stream` 为 SSE 实时流（W-19） |
 | GET | `/v1/audit` | 审计（分页/过滤） |
 | POST | `/v1/db/backup` | 备份（本机管理员） |
 | POST | `/v1/dataplanes/{name}/reconnect` | 重连数据面 |
 | POST | `/v1/dataplanes/{name}/restart` | 显式重启（需确认 token） |
+
+SSE 事件流（W-19）：`GET /v1/events?stream=1` 先按时间正序回放最近持久化事件
+（每条带 `id:` + `data:`），随后推送进程内事件总线实时事件（无持久化 `id`，
+代际写入 `DetailJSON`）；每 15s 发 `: keep-alive` 注释心跳，慢订阅者丢弃而
+不阻塞 apply；认证/传输与普通端点一致。`cakectl events --follow` 消费该流并
+逐行输出事件 JSON（NDJSON）。未持久化的总线事件不在重连后补发，也暂不支持
+`Last-Event-ID` 断点续传。
 
 ### 10.3 示例
 
@@ -2133,6 +2140,13 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > 允许/拒绝客户端、错误 CA、无证书、ACL 拒绝、组合 Bearer 与 CLI HTTPS；
 > 未实现在线证书热轮换/CRL/OCSP 与按路径 RBAC。G1 真实流量仍 blocked。
 > 详见 [W-18 验收记录](acceptance/w18-mtls.md)。
+>
+> **W-19 事件 SSE 实时流（2026-12-19）**：`GET /v1/events?stream=1`（或
+> `Accept: text/event-stream`）按时间正序回放持久化事件后推送事件总线实时
+> 事件并发送心跳；`cakectl events --follow` 通过本地 socket/TCP/mTLS 消费
+> 并逐行输出事件 JSON。已覆盖回放顺序、实时事件、心跳、强制 JSON、无 store/
+> 无 Flusher 拒绝、CLI SSE 解析/错误映射/本地 socket。详见
+> [W-19 验收记录](acceptance/w19-sse.md)。
 
 ### 12.1 测试金字塔
 
@@ -2413,6 +2427,7 @@ W-02 验收自检：
 | W-16 | readyz 联合健康、覆盖率加固、诚实 G1 边界 | §10, §11.2, §12 | 联合检查失败分支确定性验证；门槛收紧不伪报 G1 |
 | W-17 | 保留清理、备份校验、last_good fail-static | §2.4, §5.2, §11.4 | 清理/备份/降级只读确定性验证；不伪造 G1 |
 | W-18 | 远程 mTLS、客户端证书 ACL、CLI HTTPS、重载保护 | §10.1, §10.5, §12 | 证书链/ACL/Bearer 组合与拒绝分支确定性验证；不伪造 G1 |
+| W-19 | 事件 SSE 实时流、cakectl events --follow | §10.2, §10.4, §12 | 回放顺序/实时事件/心跳/拒绝分支与 CLI SSE 确定性验证；不伪造 G1 |
 
 ---
 
