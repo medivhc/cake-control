@@ -3,8 +3,11 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-02 模块骨架**（接口/迁移/测试脚手架已就位，算法与平台适配待
-W-10..W-15）。设计基线见 [docs/DESIGN.md](docs/DESIGN.md)。
+当前状态：**W-14 平台集成（控制面侧）**。已完成策略/存储、数据面契约、autorate、
+分流规则、平台服务/本地认证/CLI 接线与交叉构建；真实平台 FlowOwner、DNS 代理、
+`wintun`/Android `FromFD` 数据面后端与 `last_good.json` fail-static 仍未实现。
+设计基线见 [docs/DESIGN.md](docs/DESIGN.md)，平台边界见
+[docs/PLATFORMS.md](docs/PLATFORMS.md)。
 
 ## 快速开始
 
@@ -13,18 +16,43 @@ W-10..W-15）。设计基线见 [docs/DESIGN.md](docs/DESIGN.md)。
 go build ./...
 go test ./...
 
+# 竞态测试
+go test -race ./...
+
 # 交叉构建门槛
+GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build ./...
+GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build ./...
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./...
-GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build ./...
 ```
 
-运行（W-02 只完成装配，server/reconcile 循环尚未接线）：
+运行本地 daemon（YAML 或 JSON 配置；默认本地 Unix socket / Windows pipe）：
+
+```yaml
+# config.yaml
+db_path: /tmp/cake-control/state.db
+socket: /tmp/cake-control/control.sock
+dataplane_socket: ""      # 非空时连接 tun-cake admin socket
+tick_ms: 250
+apply_timeout_ms: 5000
+log_level: info
+```
 
 ```bash
-go run ./cmd/cake-control --db /tmp/cake-control/state.db
+go run ./cmd/cake-control -config config.yaml
+
+# 本地 socket 默认权限即认证
+go run ./cmd/cakectl --socket /tmp/cake-control/control.sock state
+go run ./cmd/cakectl --socket /tmp/cake-control/control.sock doctor
+go run ./cmd/cakectl --socket /tmp/cake-control/control.sock policy apply -f home.json --activate
+
+# 显式 TCP 开发模式（配置 listen: 127.0.0.1:8080 + auth_token）
+go run ./cmd/cakectl --server http://127.0.0.1:8080 --token "$TOKEN" state
 go run ./cmd/cakectl version
 ```
+
+退出码：`0` 成功；`1` 校验/应用失败；`2` 用法错误；`3` 数据面/服务不可用；
+`4` 需要重启。`events --follow` 与在线 `db migrate` 当前返回明确错误。
 
 ## 模块
 
@@ -32,22 +60,26 @@ go run ./cmd/cakectl version
 |---|---|
 | `api/v1` | 对外 JSON 类型、错误形状、版本常量 |
 | `dataplane` | 版本化 `DataPlane` 契约与 DTO |
-| `control` | 嵌入式/gomobile 公共 facade |
+| `control` | 嵌入式/gomobile 公共 facade（含 HTTP handler 装配） |
+| `mobile` | gomobile 嵌入式生命周期导出（Start/Stop/Version） |
 | `internal/policy` | 策略模型、默认值、校验/编译 |
 | `internal/rules` | app/domain/CIDR/port 规则与 FlowOwner/DNS |
 | `internal/store` | SQLite 唯一真源、迁移、审计 |
 | `internal/autorate` | CAKE 峰值 + RTT/CoDel 控制律 |
 | `internal/reconcile` | desired → applied、回滚与退避 |
-| `internal/server` | HTTP/JSON、本地 socket/pipe |
-| `internal/platform` | 三平台能力、路径、生命周期 |
-| `cmd/*` | daemon 与 `cakectl` |
+| `internal/server` | HTTP/JSON、Unix socket/pipe、peercred/ACL/Bearer 认证 |
+| `internal/platform` | 三平台能力、路径、服务生命周期、本地拨号 |
+| `internal/pipe` | 无额外依赖的 Windows named pipe（x/sys/windows） |
+| `cmd/cake-control` | daemon / Windows Service 入口 |
+| `cmd/cakectl` | 本地/TCP CLI 客户端 |
 
 ## 文档
 
 - [总体设计](docs/DESIGN.md)
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
-- [HTTP API](docs/API.md)
+- [HTTP API 与 CLI](docs/API.md)
+- [W-14 验收记录](docs/acceptance/w14-platform.md)
 - [W-02 验收记录](docs/acceptance/w02-skeleton.md)
 
 ## 协作

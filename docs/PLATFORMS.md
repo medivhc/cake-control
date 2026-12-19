@@ -1,44 +1,113 @@
-# 三平台支持（W-02 骨架）
+# 三平台支持（W-14 控制面平台集成）
 
-状态：W-02 只保证**交叉构建**与平台接口存在；运行期能力由 W-14 补齐。
-完整能力矩阵以 [DESIGN.md §9](DESIGN.md#9-平台集成w-14) 为准。
+状态：W-14 已交付**控制面侧**平台集成：daemon/CLI 接线、本地认证、服务
+生命周期、配置加载与交叉构建；**真实数据面平台适配仍未实现**（见下方
+“未实现/未验证”）。设计能力矩阵以 [DESIGN.md §9](DESIGN.md#9-平台集成w-14)
+为准，验收记录见 [acceptance/w14-platform.md](acceptance/w14-platform.md)。
 
 ## 构建矩阵
 
-| 平台 | 目标 | W-02 验证命令 | 状态 |
+| 平台 | 目标 | 验证命令 | 本轮结果 |
 |---|---|---|---|
-| Linux/amd64 | daemon + Unix socket | `go build ./...` / `go test ./...` | 通过 |
-| Linux/arm64 | 路由器/ARM | `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...` | 通过 |
-| Windows/amd64 | Service + named pipe | `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...` | 通过（服务/管道 W-14） |
-| Android/arm64 | gomobile AAR | `GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./...` | 通过（AAR/VpnService W-14） |
+| Linux/amd64 | daemon + Unix socket + 测试 | `go build ./...` / `go test ./...` | 通过（本机单测含 -race） |
+| Linux/arm64 | 路由器/ARM | `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...` | 通过（交叉构建） |
+| Windows/amd64 | Service + named pipe | `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...` | 通过（交叉构建） |
+| Android/arm64 | 嵌入式控制面 / gomobile | `GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./...` | 通过（交叉构建） |
 
 > `GOOS=android` 同时匹配 `linux` build tag；Linux 专属文件统一写成
-> `//go:build linux && !android`，避免重复声明。
+> `//go:build linux && !android`，避免重复声明。交叉构建通过不等于对应平台
+> 运行期冒烟已验证。
 
-## 路径与形态
+## 控制端点、路径与形态
 
 | 平台 | 控制端点 | 默认 DB | 默认配置 |
 |---|---|---|---|
-| Linux | `/run/cake-control/control.sock` | `/var/lib/cake-control/state.db` | `/etc/cake-control/config.yaml` |
-| Windows | `\\.\pipe\cake-control` | `%ProgramData%\cake-control\state.db` | `%ProgramData%\cake-control\config.yaml` |
-| Android | Go 接口（无 socket） | 应用私有目录 `files/cake-control/state.db` | 由 `mobile.Start` 注入 |
+| Linux | `/run/cake-control/control.sock`（0600，`SO_PEERCRED`） | `/var/lib/cake-control/state.db` | `/etc/cake-control/config.yaml` |
+| Windows | `\\.\pipe\cake-control`（SDDL ACL） | `%ProgramData%\cake-control\state.db` | `%ProgramData%\cake-control\config.yaml` |
+| Android | Go 接口（无 daemon socket） | 由宿主通过 `mobile.Start(dbPath)` 注入 | 无（由 `mobile.Start` 参数） |
 
-## 平台能力
+Linux 默认路径可通过 `cake-control --db/--socket/--config` 覆盖；
+Windows 端点由 `platform.DefaultPaths()` 给出，CLI/daemon 可通过 `--socket`
+覆盖。`cakectl` 默认连接同名平台本地端点。
 
-| 能力 | Linux | Windows | Android |
-|---|---|---|---|
-| 热速率 | W-11 | W-11 | W-11 |
-| 结构性热更 | `requires_restart` | 同 | 同 |
-| app 归属 | netlink + `/proc`（W-13） | IP Helper（W-13） | `getConnectionOwnerUid`（W-13） |
-| DNS 观测 | 本地代理（默认关） | 同 | VPN DNS 代理 |
-| SQLite | `modernc.org/sqlite` | 同 | 同 |
-| 服务形态 | systemd | Windows Service | VpnService 进程内 |
+## 已实现（控制面）
 
-## 已知限制（W-02）
+| 能力 | Linux | Windows | Android | 说明 |
+|---|---|---|---|---|
+| 服务/生命周期 | systemd `sd_notify`（可选）+ `SIGHUP`/`SIGTERM`/`SIGINT` | `svc.Run("cake-control")` + Stop/Shutdown + Application 事件日志（尽力写入） | `mobile.Start/Stop` 进程内控制面 | Windows/Android 真机未运行验证 |
+| 本地认证 | Unix socket 0600 + Accept 时 `SO_PEERCRED`（同 UID 或 root） | named pipe SDDL ACL（Administrators/LocalSystem/服务 SID） | 进程内调用，无 socket | `PeerAllowed(nil)`/TCP 恒拒绝 |
+| 显式 TCP 开发模式 | loopback + `auth_token` + `RequireBearer` | 同 | 同 | 非 loopback 配置被拒绝；mTLS 未实现 |
+| 配置 | YAML/JSON，`Config.Load` | 同 | 由 `mobile.Start` 注入 | 见 `internal/config` |
+| 控制面 server | `control.Controller.Handler` + `server.Listen` | 同（named pipe listener） | 通过 Go handler | handler 在 httptest 可直接测 |
+| 数据面监督 | `internal/dataplane.Registry/Supervisor` 退避重连/事件 | 同 | 同 | 1s→30s 指数退避，VirtualClock 单测 |
+| telemetry 轮询 | `control.Start` 周期 `Snapshot`→`/v1/stats` | 同 | 同 | 无数据面时 `available=false` |
+| CLI | `cakectl` 本地 socket / `--server --token` | 本地 pipe / TCP 开发模式 | 不适用（库形态） | 见 `docs/API.md` |
 
-- `internal/platform/windows` 只固定 Service 名与控制命令，`svc.Run` 与
-  named pipe ACL 在 W-14。
-- `internal/platform/android` 只提供包内默认路径；真实路径需要 VpnService
-  通过 `mobile` 注入。
-- `cakectl`/daemon 的 server、telemetry、reconcile 循环尚未接线（W-11/W-15）。
-- 不宣称 Windows/Android 已具备完整数据面；wintun/FromFD 由 W-14 spike 决定。
+### Linux systemd 示例（Type=notify 可选）
+
+```ini
+[Unit]
+Description=cake-control
+After=network-online.target tun-cake.service
+Wants=tun-cake.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/cake-control --config /etc/cake-control/config.yaml
+Restart=on-failure
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cake-control /run/cake-control
+# 可选：仅当需要绑定 53 端口时
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`NOTIFY_SOCKET` 存在时，daemon 在控制端点 listener 就绪后发送 `READY=1`，
+`SIGHUP` 发送 `RELOADING=1`/`READY=1`，关闭前发送 `STOPPING=1`。
+`SIGHUP` 只热更新 `log_level`；其他运行时字段变更显式报错要求重启。
+
+### Windows Service/named pipe 说明
+
+- 服务名固定 `cake-control`；`windows-service`、`named-pipe`、`pipe-acl`
+  为已实现的能力位。named pipe 监听/拨号在 `internal/pipe` 内用
+  `golang.org/x/sys/windows` 实现，未新增 `go-winio` 依赖。
+- 管道 SDDL 仅授予 `Administrators`、`LocalSystem` 与可解析时的
+  `NT SERVICE\cake-control`；服务未安装时回退为 Administrators+LocalSystem，
+  不放开给普通用户/Everyone。
+- `scripts/windows-smoke.ps1` 只执行构建并声明运行期服务安装/ACL 冒烟需要
+  管理员与真实 Windows runner；本环境无法验证 `sc.exe create`、事件日志源
+  注册与管道读写超时（`pipeConn` 的 deadline 方法当前为 no-op）。
+
+### Android / gomobile 说明
+
+- `mobile.Start(dbPath)` 打开 SQLite、装配 `control.Controller` 并启动后台
+  循环；`mobile.Stop()` 幂等关闭控制器；`mobile.Version()` 返回版本。
+- 导出签名仅使用 string/error，满足 gomobile 简单类型约束。
+- `scripts/android-build.sh` 在交叉构建之外，仅当环境存在 `gomobile` 时
+  尝试生成 AAR；真实 `VpnService`、`ParcelFileDescriptor` fd 注入、
+  `protect()` 上游 socket 与 DNS 代理尚未接线。
+
+## 未实现 / 明确限制
+
+- **真实 FlowOwner**：Linux netlink diag + `/proc`、Windows IP Helper
+  (`GetExtendedTcpTable`/`GetExtendedUdpTable`)、Android
+  `getConnectionOwnerUid` 均未实现；控制面规则引擎保留接口/缓存，运行时
+  缺 owner 时计 `owner_miss`。
+- **DNS 观测/代理**：Linux/Windows 本地 DNS 代理与 Android VPN DNS 代理
+  未实现；domain 规则依赖外部注入的 DNS 观测证据，缺失计 `dns_miss`。
+- **数据面后端**：Windows `wintun` 与 Android `FromFD` 适配器未实现；
+  当前仓库只有 `tuncake` in-process/Unix admin 与 `fwdstack` render-only
+  适配器，不宣称 Windows/Android 具备完整数据面。
+- **last_good.json fail-static**：尚未实现；SQLite 损坏时 `control.New`
+  返回显式错误，不会伪造只读降级。启动 reconcile 依赖 DB 中 active_state。
+- **Windows 管道超时**：HTTP server 的 Read/WriteTimeout 依赖 `net.Conn`
+  deadline；当前 `pipeConn.Set*Deadline` 为 no-op，请求体 1MiB 上限仍由
+  handler 强制。需真实 Windows 测试后补齐。
+- **mTLS/远程模式**：配置仅允许 loopback TCP 开发模式，远程 mTLS 未实现。
+- **run-time 验证**：本环境为 Linux/amd64，只完成了交叉构建与 Linux
+  单测/竞态测试；Windows Service/named pipe、Android AAR/VpnService 与
+  systemd 实际启动需在对应 runner/真机验证。

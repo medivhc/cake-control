@@ -656,19 +656,19 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusServiceUnavailable, unavailableProblem(r, "dataplane registry is not wired"))
 		return
 	}
-	dp, ok := s.deps.Registry.Get(r.PathValue("name"))
-	if !ok {
-		writeProblem(w, http.StatusNotFound, apiv1.Problem{
-			Type: "https://cake-control.local/errors/not-found", Title: "not found",
-			Status: http.StatusNotFound, Code: "dataplane.not_found",
-			Detail: r.PathValue("name"), Instance: r.URL.Path,
-		})
-		return
-	}
+	name := r.PathValue("name")
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	caps, err := dp.Capabilities(ctx)
+	caps, err := s.deps.Registry.Reconnect(ctx, name)
 	if err != nil {
+		if errors.Is(err, dpreg.ErrNotFound) {
+			writeProblem(w, http.StatusNotFound, apiv1.Problem{
+				Type: "https://cake-control.local/errors/not-found", Title: "not found",
+				Status: http.StatusNotFound, Code: "dataplane.not_found",
+				Detail: name, Instance: r.URL.Path,
+			})
+			return
+		}
 		writeProblem(w, http.StatusServiceUnavailable, apiv1.Problem{
 			Type: "https://cake-control.local/errors/unavailable", Title: "unavailable",
 			Status: http.StatusServiceUnavailable, Code: "dataplane.unavailable",

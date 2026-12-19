@@ -1,4 +1,4 @@
-# HTTP/JSON API（W-11 数据面控制面）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
@@ -123,12 +123,79 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 - 原子写（临时文件 + fsync + rename），保留最近 5 版 `.bak.1..5`；
 - 成功返回 `requires_restart=true`，能力位仅 `config-render`，不宣称热更。
 
-## 认证
+## 传输、认证与运行时配置（W-14）
 
-- 本地 Unix socket / named pipe：权限即认证（W-14 补 SO_PEERCRED / ACL）。
-- `PeerAllowed` 在 W-14 前**默认拒绝**；不得把未认证连接当作可信来源。
-- 显式 TCP 开发模式：`RequireBearer` 中间件；未配置 token 时同样默认拒绝，
-  避免"未启用认证"被误当成"已认证"。
+- **本地端点**：`cake-control` 默认监听平台本地端点。
+  - Linux/Android Unix socket 创建为 `0600`；Accept 时通过 `SO_PEERCRED`
+    校验对端 UID 为服务 euid 或 root（`PeerAllowed`）。残留的失效 socket
+    会被替换，仍被监听或无法探测的路径报错，不静默删除。
+  - Windows 使用 `\\.\pipe\cake-control`；创建 named pipe 时附带 SDDL ACL，
+    仅允许 `Administrators`、`LocalSystem` 以及服务未安装时回退的这两个组
+    （服务已安装且可解析时额外允许 `NT SERVICE\cake-control`）。不引入
+    `go-winio`，实现位于 `internal/pipe` + `internal/server`。
+  - `PeerAllowed(nil)` 与非本地连接（TCP）恒为 `false`；handler 在 HTTP
+    单测中仍可直接 `ServeHTTP`，认证在 listener/transport 层完成。
+- **显式 TCP 开发模式**：`listen` 必须是 loopback（`127.0.0.1`/`localhost`/
+  loopback IP 字面量）才通过配置校验，且 `auth_token` 必填。`server.Listen`
+  用 `RequireBearer` 包装 handler：缺失/错误 token 返回 `401`；token 为空
+  时无条件拒绝。远程访问仍需显式启用 + mTLS（本轮未实现 mTLS，配置会拒绝
+  非 loopback 地址）。
+- **运行时配置**：`Config.Load` 按扩展名 `.yaml/.yml` 解析 YAML，其余按
+  JSON 解析；字段名保持 snake_case。`cake-control -config` 指定文件，
+  未指定且平台默认配置存在时加载默认路径。`--db/--listen/--socket/--dataplane`
+  可覆盖对应字段。`tick_ms`/`apply_timeout_ms` 传入控制器后台循环与 apply
+  超时；`retention` 仅校验，清理任务尚未接入。
+- **信号/服务生命周期**：
+  - Linux：`SIGTERM/SIGINT` 优雅关闭（先停 HTTP server，再停后台循环、
+    关闭数据面/DB）；`SIGHUP` 调用配置重载；`NOTIFY_SOCKET` 存在时在
+    listener 就绪后发送 `READY=1`，重载发送 `RELOADING=1`/`READY=1`，
+    关闭发送 `STOPPING=1`。`SIGHUP` 仅热更新 `log_level`；DB/端点/数据面/
+    tick/retention 变更显式返回 "require restart"，不伪造重载成功。
+  - Windows：`svc.IsWindowsService()` 为真时通过 `svc.Run("cake-control", ...)`
+    运行并响应 Stop/Shutdown；交互式控制台运行响应 `os.Interrupt`。
+  - Android：`mobile.Start(dbPath)`/`mobile.Stop()` 提供嵌入式控制器
+    生命周期（gomobile 只导出 string/error）；VpnService fd/`FromFD` 未接入。
+- **启动后台循环**：`control.Controller.Start` 在数据面存在时先同步尝试
+  reconcile pending/degraded 代际（数据面离线进入 `degraded` 不崩溃），
+  随后后台按 tick 轮询 `Snapshot` 写入 telemetry，并对失败 reconcile 做
+  指数退避重试；`Close` 按后台停止 → 数据面 → DB 顺序收尾。
+- **数据面 registry/supervisor**：`internal/dataplane.Registry.Reconnect`
+  执行 `Capabilities`（hello/describe）并发布
+  `dataplane.reconnected`/`dataplane.reconnect_failed` 事件；`Supervisor`
+  首次 hello 失败时按 1s→2s→…→30s 指数退避后台重连（VirtualClock 可测），
+  `Stop` 取消后台重试并标记离线。server 的
+  `POST /v1/dataplanes/{name}/reconnect` 走该路径，未知名字 `404`，失败 `503`。
+- **明确未实现**：`cakectl events --follow`（server 无 SSE 端点）返回明确
+  错误并退出 1；`cakectl db migrate`（迁移在 daemon 启动时自动执行，无在线
+  迁移端点）返回明确错误并退出 1。
+
+## cakectl CLI（W-14）
+
+`cakectl` 已接线 `docs/DESIGN.md §10.4` 的子命令：
+
+| 命令 | 行为 |
+|---|---|
+| `policy validate -f home.json` | 调 `/v1/policies/{id}/validate`；`valid=false` 或 HTTP 4xx/5xx 退出 1 |
+| `policy apply -f home.json [--activate]` | 先 GET 判断存在：存在 PUT，不存在 POST；`--activate` 再激活最新 revision |
+| `policy get <id> [--json]` | GET 策略最新 revision；输出完整 JSON 文档 |
+| `policy revisions <id>` | GET revision 列表 |
+| `policy rollback <id>` | POST rollback；响应 `requires_restart=true` 退出 4 |
+| `state` / `link ls` | GET `/v1/state` / `/v1/links` |
+| `autorate status [--link wan0]` | GET `/v1/autorate`，可按 `link_id` 过滤；找不到链路退出 1 |
+| `autorate set --link wan0 --mode hybrid` | POST `/v1/autorate/{link}` |
+| `stats [--window 5m]` | GET `/v1/stats`；`available=false` 时打印响应并退出 3 |
+| `events [--limit N]` | GET `/v1/events`；`--follow` 明确不支持 |
+| `audit [--since 1h] [--limit N] [--action A] [--actor A]` | `--since` 支持 duration 或 RFC3339，转换为 `since` 查询参数 |
+| `doctor` | 汇总 version/readyz/state/数据面能力/本地平台能力；readyz 非 200 退出 1，服务不可达退出 3 |
+| `db backup --to PATH` | POST `/v1/db/backup`（文件由服务端写出，0600） |
+| `db migrate` | 明确不支持在线迁移，退出 1 |
+| `version` / `help` | 本地输出 |
+
+全局参数（可放在子命令前后）：`--socket PATH` 覆盖本地端点；`--server URL
+--token TOKEN` 使用显式 TCP 开发模式并发送 `Authorization: Bearer TOKEN`。
+默认本地连接不带 Bearer（权限即认证）。HTTP 失败映射：`503` 或连接失败
+退出 3；`400/409/422` 且含 `requires_restart` 或响应 `requires_restart=true`
+退出 4；其余非 2xx 与校验失败退出 1；用法错误退出 2。
 
 ## 错误形状
 
