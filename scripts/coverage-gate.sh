@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # 覆盖率门槛（DESIGN §12.1 / ENGINEERING §4）。
 #
-# W-15 门禁：
-#   - 全局语句覆盖率 >= COVERAGE_MIN_PERCENT（默认 72，非回归下限）
+# W-16 门禁（W-15 基线 72% 上收紧）：
+#   - 全局语句覆盖率 >= COVERAGE_MIN_PERCENT（默认 75，非回归下限）
 #   - internal/telemetry >= TELEMETRY_MIN_PERCENT（默认 85）
 # 设计文档中所有核心包 >=85% 仍是阶段目标；本脚本每次输出逐包覆盖率，
 # 未达到的包保持可见，不用虚高阈值伪造通过。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-OVERALL_MIN="${COVERAGE_MIN_PERCENT:-72}"
+OVERALL_MIN="${COVERAGE_MIN_PERCENT:-75}"
 TELEMETRY_MIN="${TELEMETRY_MIN_PERCENT:-85}"
 PROFILE="${COVERAGE_PROFILE:-$(mktemp "${TMPDIR:-/tmp}/cake-cover.XXXXXX.out")}"
 if [ -z "${COVERAGE_PROFILE:-}" ]; then

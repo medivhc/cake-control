@@ -696,6 +696,22 @@ func (c *Controller) State(link string) (State, bool) {
 	return st, ok
 }
 
+// ConsecutiveApplyFailures 返回仍有连续 apply 失败（或已 fail-safe 关闭）的
+// 链路及计数副本，供 /v1/readyz 联合健康检查使用。
+func (c *Controller) ConsecutiveApplyFailures() map[string]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]int)
+	for link, st := range c.states {
+		if st.ApplyFailures > 0 {
+			out[link] = st.ApplyFailures
+		} else if st.Disabled {
+			out[link] = MaxApplyFailures
+		}
+	}
+	return out
+}
+
 func pickInitial(pol Policy, peak uint64, peakValid bool) uint64 {
 	if pol.InitialBps > 0 {
 		return pol.InitialBps

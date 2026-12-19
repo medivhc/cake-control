@@ -3,15 +3,20 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-15 e2e/CI/可观测性**。在 W-14 控制面/平台接线基础上补齐
-telemetry ring/1m rollup/降采样/事件聚合、DESIGN §11.1 完整 Prometheus 指标、
-`/metrics`（别名 `/v1/metrics`）、`/v1/stats?window=`、apply/rollback 指标与
-失败注入测试，以及覆盖率门槛/CI 矩阵/Linux netns+TUN e2e 脚本。真实平台
-FlowOwner、DNS 代理、`wintun`/Android `FromFD` 数据面后端与
-`last_good.json` fail-static 仍未实现；`fwdstack` 包转发未组装、`tun-cake`
-control socket 协议不兼容，G1 真实流量 e2e 明确标记 blocked（不伪造全绿）。
-设计基线见 [docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
-[docs/PLATFORMS.md](docs/PLATFORMS.md)、[W-15 验收记录](docs/acceptance/w15-e2e.md)。
+当前状态：**W-16 readyz 联合健康检查 / 覆盖率加固**。在 W-15 可观测性与
+e2e/CI 基础上，`/v1/readyz` 现在联合检查 reconciler applied、SQLite 可写与
+迁移完整、active policy 可重新编译、至少一个数据面在线（`require_dataplane`
+默认开启，可显式关闭）以及 autorate 无连续 apply 失败；任一失败返回
+`503 server.not_ready` 并在 detail 中给出原因。补强了 clock/event/pipe/
+platform/tuncake inproc/store/autorate/server 的确定性测试，总覆盖率门槛从
+72% 收紧到 75%（当前 75.45%）。真实平台 FlowOwner、DNS 代理、`wintun`/
+Android `FromFD` 数据面后端与 `last_good.json` fail-static 仍未实现；
+`fwdstack` 包转发未组装、`tun-cake` control socket 协议不兼容，G1 真实流量
+e2e 继续诚实标记 blocked（不伪造全绿）。设计基线见
+[docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
+[docs/PLATFORMS.md](docs/PLATFORMS.md)、
+[W-16 验收记录](docs/acceptance/w16-readyz.md) 与
+[W-15 验收记录](docs/acceptance/w15-e2e.md)。
 
 ## 快速开始
 
@@ -23,7 +28,7 @@ go test ./...
 # 竞态测试
 go test -race ./...
 
-# 格式/vet/覆盖率门槛（total ≥72%、telemetry ≥85%）/race/四目标构建
+# 格式/vet/覆盖率门槛（total ≥75%、telemetry ≥85%）/race/四目标构建
 bash scripts/check.sh
 
 # Linux netns + TUN e2e（需要 root、ip、/dev/net/tun；报告写入 out/）
@@ -48,6 +53,7 @@ socket: /tmp/cake-control/control.sock
 dataplane_socket: ""      # 非空时连接 tun-cake admin socket
 tick_ms: 250
 apply_timeout_ms: 5000
+require_dataplane: true   # /v1/readyz 是否要求至少一个数据面在线
 log_level: info
 ```
 
@@ -99,6 +105,7 @@ go run ./cmd/cakectl version
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
 - [HTTP API 与 CLI](docs/API.md)
+- [W-16 readyz/覆盖率验收记录](docs/acceptance/w16-readyz.md)
 - [W-15 e2e/可观测性验收记录](docs/acceptance/w15-e2e.md)
 - [W-14 验收记录](docs/acceptance/w14-platform.md)
 - [W-02 验收记录](docs/acceptance/w02-skeleton.md)

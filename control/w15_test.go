@@ -278,4 +278,8 @@ func TestObservabilityAutorateFailureMetrics(t *testing.T) {
 		fmt.Sprintf(`cake_control_events_total{kind="autorate.apply_failed",severity="warn"} %d`, autorate.MaxApplyFailures),
 		`cake_control_events_total{kind="autorate.disabled",severity="error"} 1`,
 	)
+	rec := controlHandlerRequest(t, c, http.MethodGet, "/v1/readyz")
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "autorate consecutive apply failures") {
+		t.Fatalf("readyz with disabled autorate = %d %s", rec.Code, rec.Body)
+	}
 }

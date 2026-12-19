@@ -152,14 +152,16 @@ func newDaemon(cfg config.Config, configPath string, opts cliOptions, level *slo
 	if strings.TrimSpace(cfg.DataplaneSocket) != "" {
 		dp = tuncake.NewUnix(strings.TrimSpace(cfg.DataplaneSocket))
 	}
+	requireDataPlane := cfg.RequireDataPlane
 	ctrl, err := control.New(control.Options{
 		DBPath:    cfg.DBPath,
 		DataPlane: dp,
 		// daemon 需要后台 autorate tick；策略级 autorate 默认仍为 off，
 		// 只有显式配置/切换模式后才调整速率。
-		Autorate:     true,
-		Tick:         time.Duration(cfg.TickMS) * time.Millisecond,
-		ApplyTimeout: time.Duration(cfg.ApplyTimeoutMS) * time.Millisecond,
+		Autorate:         true,
+		Tick:             time.Duration(cfg.TickMS) * time.Millisecond,
+		ApplyTimeout:     time.Duration(cfg.ApplyTimeoutMS) * time.Millisecond,
+		RequireDataPlane: &requireDataPlane,
 	})
 	if err != nil {
 		return nil, err
@@ -259,6 +261,9 @@ func checkReloadable(cur, next config.Config) error {
 	}
 	if cur.TickMS != next.TickMS || cur.ApplyTimeoutMS != next.ApplyTimeoutMS {
 		return errors.New("cake-control: tick_ms/apply_timeout_ms changes require restart")
+	}
+	if cur.RequireDataPlane != next.RequireDataPlane {
+		return errors.New("cake-control: require_dataplane changes require restart")
 	}
 	if cur.Retention != next.Retention {
 		return errors.New("cake-control: retention changes require restart")

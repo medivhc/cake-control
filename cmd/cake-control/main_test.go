@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/medivhc/cake-control/internal/config"
 )
 
 func writeTestConfig(t *testing.T, path, socket, logLevel string) {
@@ -147,5 +149,23 @@ func TestLoadConfigRejectsTCPWithoutToken(t *testing.T) {
 	}
 	if cfg.Listen != "127.0.0.1:0" || cfg.AuthToken != "secret" {
 		t.Fatalf("cfg = %+v", cfg)
+	}
+}
+
+func TestCheckReloadableRejectsRequireDataPlaneChange(t *testing.T) {
+	cur := config.Default()
+	next := cur
+	next.RequireDataPlane = !cur.RequireDataPlane
+	if err := checkReloadable(cur, next); err == nil || !strings.Contains(err.Error(), "require_dataplane") {
+		t.Fatalf("checkReloadable err = %v", err)
+	}
+	next = cur
+	next.LogLevel = "debug"
+	if err := checkReloadable(cur, next); err != nil {
+		t.Fatalf("log level reload was rejected: %v", err)
+	}
+	next.Retention.EventsDays++
+	if err := checkReloadable(cur, next); err == nil || !strings.Contains(err.Error(), "retention") {
+		t.Fatalf("retention change err = %v", err)
 	}
 }

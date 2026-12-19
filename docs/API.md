@@ -1,19 +1,37 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
 `501 server.not_implemented`。W-15 新增 `/metrics`、`/v1/metrics` 与
-`/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”。
+`/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”；W-16 补齐
+`/v1/readyz` 联合健康检查，详见“健康检查（W-16）”。
 
 ## 基础端点
 
 | Method | Path | 行为 |
 |---|---|---|
 | GET | `/v1/healthz` | `200 {"status":"ok"}`，只表示进程存活 |
-| GET | `/v1/readyz` | reconciler 未接入或未 `applied` 时 `503 server.not_ready`（联合健康检查边界见“可观测性（W-15）”） |
+| GET | `/v1/readyz` | 联合健康检查全部通过 `200 {"status":"ready"}`；任一失败 `503 server.not_ready`（见“健康检查（W-16）”） |
 | GET | `/v1/version` | `apiVersion/version/commit/proto` |
 | GET | `/v1/state` | `generation/applied_generation/status/last_error/requires_restart`、active policy/revision、数据面能力 |
 | GET | `/v1/links` | 当前 active revision 的链路配置与数据面能力 |
+
+## 健康检查（W-16）
+
+`GET /v1/readyz` 依次检查以下条件，全部通过返回 `200 {"status":"ready"}`；
+任一失败返回 `503`，RFC 7807 形状保持
+`type=https://cake-control.local/errors/not-ready`、`title=not ready`、`code=server.not_ready`、`instance=/v1/readyz`，
+`detail` 给出首个失败原因：
+
+- reconciler 已接线且状态为 `applied`（否则 `state=... applied=...`）；
+- SQLite 就绪探针：嵌入迁移全部登记且 checksum 一致，并在
+  `BEGIN IMMEDIATE` 写事务中验证可写后回滚（无持久副作用）；只读/关闭/未迁移
+  数据库均失败；
+- 当前 active policy 存在、可读取，并能按当前数据面能力重新编译且无 error
+  诊断；
+- `require_dataplane`（配置默认 `true`）开启时，数据面 registry 非空且至少
+  一个数据面快照成功且 health 不是 `unavailable`；关闭时跳过本项；
+- autorate 不存在连续 apply 失败或 fail-safe 关闭的链路。
 
 ## 策略
 
@@ -74,9 +92,8 @@ generation，并返回 warning，不伪造 `applied`。
 - **HTTP 计数**：server handler 外层中间件记录每个请求的 method 与实际首个
   HTTP status（含 400/404/503），写入 `cake_control_api_requests_total`；
   `PeerAllowed(nil)==false` 与 handler 单测免认证契约不变。
-- **边界**：`/v1/readyz` 当前只检查 reconciler 已接线且 `applied`，未实现
-  DB 可写/迁移/编译/数据面在线/autorate 连续失败的联合检查（见 DESIGN §11.2
-  边界）；minimal server 无 telemetry 时 `/metrics` 输出零值基础指标，
+- **边界**：`/v1/readyz` 的联合检查已由 W-16 落地（见“健康检查（W-16）”与
+  DESIGN §11.2）；minimal server 无 telemetry 时 `/metrics` 输出零值基础指标，
   `/v1/stats` 返回 `503`。
 
 ## autorate（W-12）
@@ -179,13 +196,15 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   JSON 解析；字段名保持 snake_case。`cake-control -config` 指定文件，
   未指定且平台默认配置存在时加载默认路径。`--db/--listen/--socket/--dataplane`
   可覆盖对应字段。`tick_ms`/`apply_timeout_ms` 传入控制器后台循环与 apply
-  超时；`retention` 仅校验，清理任务尚未接入。
+  超时；`require_dataplane`（默认 `true`）控制 `/v1/readyz` 是否要求至少一个
+  数据面在线；`retention` 仅校验，清理任务尚未接入。
 - **信号/服务生命周期**：
   - Linux：`SIGTERM/SIGINT` 优雅关闭（先停 HTTP server，再停后台循环、
     关闭数据面/DB）；`SIGHUP` 调用配置重载；`NOTIFY_SOCKET` 存在时在
     listener 就绪后发送 `READY=1`，重载发送 `RELOADING=1`/`READY=1`，
     关闭发送 `STOPPING=1`。`SIGHUP` 仅热更新 `log_level`；DB/端点/数据面/
-    tick/retention 变更显式返回 "require restart"，不伪造重载成功。
+    tick/retention/require_dataplane 变更显式返回 "require restart"，不伪造
+    重载成功。
   - Windows：`svc.IsWindowsService()` 为真时通过 `svc.Run("cake-control", ...)`
     运行并响应 Stop/Shutdown；交互式控制台运行响应 `os.Interrupt`。
   - Android：`mobile.Start(dbPath)`/`mobile.Stop()` 提供嵌入式控制器

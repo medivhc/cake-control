@@ -55,6 +55,9 @@ type Options struct {
 	Tick time.Duration
 	// ApplyTimeout 是策略 apply 超时；<=0 使用 reconcile 默认 5s。
 	ApplyTimeout time.Duration
+	// RequireDataPlane 控制 /v1/readyz 是否要求至少一个数据面在线；nil
+	// 默认要求（DESIGN §11.2），显式 false 用于纯策略/嵌入式无数据面模式。
+	RequireDataPlane *bool
 }
 
 type publicClockAdapter struct{ c Clock }
@@ -141,9 +144,10 @@ type Controller struct {
 	reconcileDelay   time.Duration
 	lastReconcileErr string
 
-	dbPath    string
-	telemetry *telemetry.Collector
-	registry  *dpreg.Registry
+	dbPath           string
+	requireDataPlane bool
+	telemetry        *telemetry.Collector
+	registry         *dpreg.Registry
 
 	rulesMu       sync.RWMutex
 	program       *rules.Program
@@ -202,25 +206,30 @@ func New(opts Options) (*Controller, error) {
 			return nil, err
 		}
 	}
+	requireDataPlane := true
+	if opts.RequireDataPlane != nil {
+		requireDataPlane = *opts.RequireDataPlane
+	}
 	reconciler := reconcile.New(clk, dps, st, bus)
 	reconciler.SetMetrics(tm)
 	if opts.ApplyTimeout > 0 {
 		reconciler.SetTimeouts(opts.ApplyTimeout, 0)
 	}
 	return &Controller{
-		clock:       clk,
-		store:       st,
-		dataplane:   opts.DataPlane,
-		reconciler:  reconciler,
-		events:      bus,
-		autorate:    opts.Autorate,
-		tick:        tick,
-		ar:          autorate.New(clk, nil),
-		arOverrides: make(map[string]autorate.Mode),
-		arLast:      make(map[string]arLastState),
-		dbPath:      opts.DBPath,
-		telemetry:   tm,
-		registry:    reg,
+		clock:            clk,
+		store:            st,
+		dataplane:        opts.DataPlane,
+		reconciler:       reconciler,
+		events:           bus,
+		autorate:         opts.Autorate,
+		tick:             tick,
+		ar:               autorate.New(clk, nil),
+		arOverrides:      make(map[string]autorate.Mode),
+		arLast:           make(map[string]arLastState),
+		dbPath:           opts.DBPath,
+		requireDataPlane: requireDataPlane,
+		telemetry:        tm,
+		registry:         reg,
 	}, nil
 }
 
@@ -489,7 +498,7 @@ func (c *Controller) Close(ctx context.Context) error {
 // HTTP handler。认证/传输（Unix socket、named pipe 或显式 TCP）由 server.Listen
 // 在监听阶段施加。导出签名只使用标准库类型，不泄漏 internal 类型。
 func (c *Controller) Handler(version, commit string) http.Handler {
-	srv := server.New(config.Config{DBPath: c.dbPath}, server.Deps{
+	srv := server.New(config.Config{DBPath: c.dbPath, RequireDataPlane: c.requireDataPlane}, server.Deps{
 		Version:   version,
 		Commit:    commit,
 		Store:     c.store,
@@ -608,6 +617,15 @@ func parseAutorateMode(mode string) (autorate.Mode, error) {
 	default:
 		return "", fmt.Errorf("%w: %q", ErrInvalidAutorateMode, mode)
 	}
+}
+
+// AutorateConsecutiveFailures 返回当前 autorate 连续 apply 失败链路计数，
+// 供 /v1/readyz 联合健康检查使用（无失败时为空）。
+func (c *Controller) AutorateConsecutiveFailures() map[string]int {
+	if c == nil || c.ar == nil {
+		return nil
+	}
+	return c.ar.ConsecutiveApplyFailures()
 }
 
 func (c *Controller) policyDocForLink(ctx context.Context, link string) (policy.Document, error) {

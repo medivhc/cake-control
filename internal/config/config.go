@@ -16,15 +16,17 @@ import (
 //
 // W-14 起支持 YAML（默认）与既有 JSON；字段名保持 snake_case 兼容。
 type Config struct {
-	DBPath          string    `json:"db_path" yaml:"db_path"`
-	Listen          string    `json:"listen" yaml:"listen"`
-	Socket          string    `json:"socket" yaml:"socket"`
-	AuthToken       string    `json:"auth_token" yaml:"auth_token"`
-	DataplaneSocket string    `json:"dataplane_socket" yaml:"dataplane_socket"`
-	TickMS          int       `json:"tick_ms" yaml:"tick_ms"`
-	ApplyTimeoutMS  int       `json:"apply_timeout_ms" yaml:"apply_timeout_ms"`
-	LogLevel        string    `json:"log_level" yaml:"log_level"`
-	Retention       Retention `json:"retention" yaml:"retention"`
+	DBPath          string `json:"db_path" yaml:"db_path"`
+	Listen          string `json:"listen" yaml:"listen"`
+	Socket          string `json:"socket" yaml:"socket"`
+	AuthToken       string `json:"auth_token" yaml:"auth_token"`
+	DataplaneSocket string `json:"dataplane_socket" yaml:"dataplane_socket"`
+	TickMS          int    `json:"tick_ms" yaml:"tick_ms"`
+	ApplyTimeoutMS  int    `json:"apply_timeout_ms" yaml:"apply_timeout_ms"`
+	// RequireDataPlane 控制 /v1/readyz 是否要求至少一个数据面在线（§11.2）。
+	RequireDataPlane bool      `json:"require_dataplane" yaml:"require_dataplane"`
+	LogLevel         string    `json:"log_level" yaml:"log_level"`
+	Retention        Retention `json:"retention" yaml:"retention"`
 }
 
 // Retention 是本地保留策略，0 表示使用内置默认。
@@ -38,14 +40,15 @@ type Retention struct {
 // Default 返回保守的运行时默认值。
 func Default() Config {
 	return Config{
-		DBPath:          "state.db",
-		Listen:          "",
-		Socket:          "",
-		AuthToken:       "",
-		DataplaneSocket: "",
-		TickMS:          250,
-		ApplyTimeoutMS:  5000,
-		LogLevel:        "info",
+		DBPath:           "state.db",
+		Listen:           "",
+		Socket:           "",
+		AuthToken:        "",
+		DataplaneSocket:  "",
+		TickMS:           250,
+		ApplyTimeoutMS:   5000,
+		RequireDataPlane: true,
+		LogLevel:         "info",
 		Retention: Retention{
 			AuditDays:     180,
 			EventsDays:    30,
