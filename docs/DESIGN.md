@@ -12,7 +12,7 @@
 >   `cobalt_should_drop()`；
 > - RFC 8289（CoDel）、RFC 8290（FQ-CoDel）与 CoDel 原论文。
 >
-> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-19 实现以本文的接口、不变量
+> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-20 实现以本文的接口、不变量
 > 与验收口径为准。若实现时发现与 tun-cake / fwdstack 的真实语义冲突，以源码
 > 语义为准，并在进度中提出修订，不得静默改变契约。
 
@@ -1863,8 +1863,11 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
   Bearer；mTLS 模式要求由 `tls_client_ca_file` 验证的客户端证书（最低
   TLS 1.2），并要求证书 Subject.CommonName 或任一 DNS SAN 精确命中
   `tls_allowed_clients` ACL；若同时配置 `auth_token` 则 Bearer 为额外因子。
-  不做 cookie/session。TLS 证书/私钥/CA/ACL 与 `auth_token` 变更均需重启
-  （SIGHUP 显式返回 require restart），不支持跳过证书校验的开关。
+  不做 cookie/session。TCP/mTLS 模式下 TLS 证书/私钥/客户端 CA/ACL 与
+  `auth_token` 可通过 SIGHUP 原子热轮换（W-20）：先完整校验/加载新凭证再
+  一次性切换，失败保留旧凭证；变更在后续 TLS 握手/HTTP 请求生效，已建立
+  TLS 会话不强制断开；传输模式/监听地址等结构性变更仍需重启。不支持跳过
+  证书校验的开关；CRL/OCSP 与按路径 RBAC 未实现。
 - **限额**：请求体 ≤1MiB；规则 ≤10k；超时：读 5s、apply 5s、list 2s。
 - **幂等**：写请求支持 `Idempotency-Key`；并发写用 `If-Match:
   "<generation>"`（等价于 `expected_generation`）。
@@ -2008,7 +2011,9 @@ cakectl db migrate
 - 远程 API 必须 mTLS + ACL；拒绝无认证写。W-18 已落地控制面/CLI 侧：
   `server.Listen` 在 TLS 模式下强制 `RequireAndVerifyClientCert` +
   `VerifyConnection` 白名单校验；`cakectl` 仅通过 `--ca`/`--client-cert`/
-  `--client-key` 建立 HTTPS，不提供跳过校验开关。
+  `--client-key` 建立 HTTPS，不提供跳过校验开关。W-20 的 SIGHUP 重载先完整
+  校验/加载新凭证再原子切换，失败保留旧状态；旧 TLS 连接不被强制断开，
+  吊销/撤销仍需重启或断连（无 CRL/OCSP）。
 - 审计记录 actor/request_id/前后 hash；可选哈希链。
 
 ---
@@ -2138,7 +2143,8 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > Bearer 叠加）；`cakectl` 支持 `--ca`/`--client-cert`/`--client-key`；
 > `auth_token`/TLS 字段热重载显式 require restart。已有确定性测试覆盖
 > 允许/拒绝客户端、错误 CA、无证书、ACL 拒绝、组合 Bearer 与 CLI HTTPS；
-> 未实现在线证书热轮换/CRL/OCSP 与按路径 RBAC。G1 真实流量仍 blocked。
+> 未实现在线证书热轮换/CRL/OCSP 与按路径 RBAC（在线证书/凭证热轮换已由
+> W-20 补齐）。G1 真实流量仍 blocked。
 > 详见 [W-18 验收记录](acceptance/w18-mtls.md)。
 >
 > **W-19 事件 SSE 实时流（2026-12-19）**：`GET /v1/events?stream=1`（或
@@ -2147,6 +2153,15 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > 并逐行输出事件 JSON。已覆盖回放顺序、实时事件、心跳、强制 JSON、无 store/
 > 无 Flusher 拒绝、CLI SSE 解析/错误映射/本地 socket。详见
 > [W-19 验收记录](acceptance/w19-sse.md)。
+>
+> **W-20 传输凭证在线热轮换（2026-12-19）**：`server.ReloadableTransport`
+> 支持 TCP/mTLS 的 `auth_token`、服务端证书/私钥、客户端 CA 与 ACL 原子
+> 热更新；daemon `SIGHUP` 重新加载配置并接入 `Reload`，校验/加载失败保持
+> 旧凭证且不改 `d.cfg`。已覆盖明文 token 轮换、mTLS 证书/CA/ACL/可选 Bearer
+> 组合轮换、仅服务端证书/仅 ACL 轮换、失败回滚、监听地址/模式切换拒绝与
+> daemon 真实 TCP token 热重载。未实现 CRL/OCSP、按路径 RBAC；已建立 TLS
+> 连接不强制断开；Windows/Android 未接入运行期重载信号入口。详见
+> [W-20 验收记录](acceptance/w20-reload.md)。
 
 ### 12.1 测试金字塔
 
@@ -2428,6 +2443,7 @@ W-02 验收自检：
 | W-17 | 保留清理、备份校验、last_good fail-static | §2.4, §5.2, §11.4 | 清理/备份/降级只读确定性验证；不伪造 G1 |
 | W-18 | 远程 mTLS、客户端证书 ACL、CLI HTTPS、重载保护 | §10.1, §10.5, §12 | 证书链/ACL/Bearer 组合与拒绝分支确定性验证；不伪造 G1 |
 | W-19 | 事件 SSE 实时流、cakectl events --follow | §10.2, §10.4, §12 | 回放顺序/实时事件/心跳/拒绝分支与 CLI SSE 确定性验证；不伪造 G1 |
+| W-20 | TCP/mTLS 传输凭证 SIGHUP 原子热轮换 | §10.1, §10.5, §12 | token/TLS 证书/CA/ACL 轮换、失败保持旧凭证、结构性变更拒绝确定性验证；不伪造 G1 |
 
 ---
 
