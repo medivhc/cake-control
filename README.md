@@ -3,11 +3,15 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-14 平台集成（控制面侧）**。已完成策略/存储、数据面契约、autorate、
-分流规则、平台服务/本地认证/CLI 接线与交叉构建；真实平台 FlowOwner、DNS 代理、
-`wintun`/Android `FromFD` 数据面后端与 `last_good.json` fail-static 仍未实现。
-设计基线见 [docs/DESIGN.md](docs/DESIGN.md)，平台边界见
-[docs/PLATFORMS.md](docs/PLATFORMS.md)。
+当前状态：**W-15 e2e/CI/可观测性**。在 W-14 控制面/平台接线基础上补齐
+telemetry ring/1m rollup/降采样/事件聚合、DESIGN §11.1 完整 Prometheus 指标、
+`/metrics`（别名 `/v1/metrics`）、`/v1/stats?window=`、apply/rollback 指标与
+失败注入测试，以及覆盖率门槛/CI 矩阵/Linux netns+TUN e2e 脚本。真实平台
+FlowOwner、DNS 代理、`wintun`/Android `FromFD` 数据面后端与
+`last_good.json` fail-static 仍未实现；`fwdstack` 包转发未组装、`tun-cake`
+control socket 协议不兼容，G1 真实流量 e2e 明确标记 blocked（不伪造全绿）。
+设计基线见 [docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
+[docs/PLATFORMS.md](docs/PLATFORMS.md)、[W-15 验收记录](docs/acceptance/w15-e2e.md)。
 
 ## 快速开始
 
@@ -19,12 +23,21 @@ go test ./...
 # 竞态测试
 go test -race ./...
 
+# 格式/vet/覆盖率门槛（total ≥72%、telemetry ≥85%）/race/四目标构建
+bash scripts/check.sh
+
+# Linux netns + TUN e2e（需要 root、ip、/dev/net/tun；报告写入 out/）
+sudo bash scripts/e2e-netns.sh
+
 # 交叉构建门槛
 GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build ./...
 GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build ./...
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./...
 ```
+
+e2e 脚本退出码：`0` 全部 passed、`1` 有 failed、`2` 仅 blocked/skipped；
+当前上游缺少 G1 包转发与 admin 协议时会如实输出 `blocked` 与 JSON 报告。
 
 运行本地 daemon（YAML 或 JSON 配置；默认本地 Unix socket / Windows pipe）：
 
@@ -43,8 +56,12 @@ go run ./cmd/cake-control -config config.yaml
 
 # 本地 socket 默认权限即认证
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock state
+go run ./cmd/cakectl --socket /tmp/cake-control/control.sock stats --window 5m
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock doctor
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock policy apply -f home.json --activate
+
+# Prometheus 文本指标（本地 socket 同样走权限认证）
+curl --unix-socket /tmp/cake-control/control.sock http://localhost/metrics
 
 # 显式 TCP 开发模式（配置 listen: 127.0.0.1:8080 + auth_token）
 go run ./cmd/cakectl --server http://127.0.0.1:8080 --token "$TOKEN" state
@@ -66,8 +83,11 @@ go run ./cmd/cakectl version
 | `internal/rules` | app/domain/CIDR/port 规则与 FlowOwner/DNS |
 | `internal/store` | SQLite 唯一真源、迁移、审计 |
 | `internal/autorate` | CAKE 峰值 + RTT/CoDel 控制律 |
-| `internal/reconcile` | desired → applied、回滚与退避 |
-| `internal/server` | HTTP/JSON、Unix socket/pipe、peercred/ACL/Bearer 认证 |
+| `internal/reconcile` | desired → applied、回滚、退避与 apply/rollback 指标 |
+| `internal/telemetry` | 快照 ring/1m rollup/降采样、事件聚合、`/metrics` 指标 |
+| `internal/event` | 带 severity 的进程内事件总线与 telemetry 观察者 |
+| `internal/server` | HTTP/JSON/Prometheus、Unix socket/pipe、peercred/ACL/Bearer 认证 |
+| `internal/audit` | 审计哈希链 |
 | `internal/platform` | 三平台能力、路径、服务生命周期、本地拨号 |
 | `internal/pipe` | 无额外依赖的 Windows named pipe（x/sys/windows） |
 | `cmd/cake-control` | daemon / Windows Service 入口 |
@@ -79,6 +99,7 @@ go run ./cmd/cakectl version
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
 - [HTTP API 与 CLI](docs/API.md)
+- [W-15 e2e/可观测性验收记录](docs/acceptance/w15-e2e.md)
 - [W-14 验收记录](docs/acceptance/w14-platform.md)
 - [W-02 验收记录](docs/acceptance/w02-skeleton.md)
 

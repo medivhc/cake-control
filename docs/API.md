@@ -1,15 +1,16 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
-`501 server.not_implemented`。
+`501 server.not_implemented`。W-15 新增 `/metrics`、`/v1/metrics` 与
+`/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”。
 
 ## 基础端点
 
 | Method | Path | 行为 |
 |---|---|---|
 | GET | `/v1/healthz` | `200 {"status":"ok"}`，只表示进程存活 |
-| GET | `/v1/readyz` | reconciler 未接入或未 applied 时 `503 server.not_ready` |
+| GET | `/v1/readyz` | reconciler 未接入或未 `applied` 时 `503 server.not_ready`（联合健康检查边界见“可观测性（W-15）”） |
 | GET | `/v1/version` | `apiVersion/version/commit/proto` |
 | GET | `/v1/state` | `generation/applied_generation/status/last_error/requires_restart`、active policy/revision、数据面能力 |
 | GET | `/v1/links` | 当前 active revision 的链路配置与数据面能力 |
@@ -37,12 +38,46 @@ generation，并返回 warning，不伪造 `applied`。
 |---|---|---|
 | GET | `/v1/autorate` | 返回持久化的 autorate 状态；每项及顶层明确标注 `rtt_source=sojourn` |
 | POST | `/v1/autorate/{link}` | `{"mode":"off\|cake-ingress\|codel\|hybrid"}` 切换模式并持久化；未接线时返回 `409 autorate.not_implemented`，不返回 501 |
-| GET | `/v1/stats` | telemetry 最近快照；`available=false` 表示尚无样本 |
+| GET | `/v1/stats` | telemetry 最近快照/rollup/事件聚合；`available=false` 表示尚无样本 |
+| GET | `/metrics`、`/v1/metrics` | Prometheus 文本指标（DESIGN §11.1 + `cake_control_events_total`） |
 | GET | `/v1/events` | 最近事件，`?limit=` 默认 100、上限 1000 |
 | GET | `/v1/audit` | 审计链，支持 `actor/action/object_type/object_id/since/until/limit` |
 | POST | `/v1/db/backup` | `{"path":...}` 或使用 `db_path.backup-<unix>`；SQLite 在线备份 |
 | POST | `/v1/dataplanes/{name}/reconnect` | `hello/describe` 重新协商并返回 capabilities |
 | POST | `/v1/dataplanes/{name}/restart` | 控制面不自动重启数据面；返回 `409 dataplane.restart_requires_operator` |
+
+## 可观测性（W-15）
+
+- **`GET /metrics`（别名 `GET /v1/metrics`）**：
+  - `200`，`Content-Type: text/plain; version=0.0.4; charset=utf-8`；
+  - 输出 DESIGN §11.1 全部指标：`cake_control_build_info`、`cake_control_up`、
+    `cake_control_dataplane_up`、`cake_control_apply_total{name,result}`、
+    `cake_control_apply_duration_seconds`（histogram `_bucket{le}`/`_sum`/
+    `_count`）、`cake_control_generation{scope}`、
+    `cake_control_autorate_rate_bps`/`peak_bps`/`state`/`changes_total`、
+    `cake_control_policy_rules`、`cake_control_owner_miss_total{platform}`、
+    `cake_control_dns_entries{set}`、`cake_control_db_size_bytes`、
+    `cake_control_api_requests_total{method,code}`；
+  - 额外输出 `cake_control_events_total{kind,severity}` 事件聚合计数；
+  - `apply_total` 的 `result`：`ok/rejected/conflict/unavailable/
+    requires_restart/error/rollback_ok/rollback_failed`；所有指标按标签排序，
+    标签值做 Prometheus 字符串转义；DB 大小在设置 `cfg.DBPath` 时读取文件。
+- **`GET /v1/stats`**：
+  - 响应含 `apiVersion`、`available`、`snapshot`（最近快照）、`rollups`
+    （1 分钟桶增量，包括 `Bucket/Link/Tin/Bytes/Packets/Drops/ECNMarks/
+    BaseDelayNS/PeakDelayNS/RateBps/Samples`）、`history`（ring 中样本数）、
+    `event_count`（`Kind/Severity/Count/LastAt` 聚合数组）；
+  - 可选 `?window=<正 duration>`（如 `1m`、`5m`）：只返回该时间窗内 rollup，
+    并在响应中回显 `window`；缺失/非法/非正值返回
+    `400 stats.invalid_window`（RFC 7807）；
+  - telemetry 未接线返回 `503 server.unavailable`。
+- **HTTP 计数**：server handler 外层中间件记录每个请求的 method 与实际首个
+  HTTP status（含 400/404/503），写入 `cake_control_api_requests_total`；
+  `PeerAllowed(nil)==false` 与 handler 单测免认证契约不变。
+- **边界**：`/v1/readyz` 当前只检查 reconciler 已接线且 `applied`，未实现
+  DB 可写/迁移/编译/数据面在线/autorate 连续失败的联合检查（见 DESIGN §11.2
+  边界）；minimal server 无 telemetry 时 `/metrics` 输出零值基础指标，
+  `/v1/stats` 返回 `503`。
 
 ## autorate（W-12）
 

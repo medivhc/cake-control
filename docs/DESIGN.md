@@ -1881,7 +1881,8 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
 | POST | `/v1/policies/{id}/rollback` | 回滚到上一 applied |
 | GET | `/v1/autorate` | 各 link 状态/速率/状态机 |
 | POST | `/v1/autorate/{link}` | `{"mode":"off / cake-ingress / codel / hybrid"}` |
-| GET | `/v1/stats` | 聚合统计（可 `?window=1m`） |
+| GET | `/v1/stats` | 聚合统计（可 `?window=1m`；非法/非正 duration 返回 `400 stats.invalid_window`） |
+| GET | `/metrics`、`/v1/metrics` | Prometheus 文本指标（`text/plain; version=0.0.4`；设计 §11.1） |
 | GET | `/v1/events` | 最近事件（或 SSE `?stream=1`） |
 | GET | `/v1/audit` | 审计（分页/过滤） |
 | POST | `/v1/db/backup` | 备份（本机管理员） |
@@ -2006,10 +2007,27 @@ cakectl db migrate
 数据面既有指标（tun-cake `tun_cake_*`、fwdstack）继续由各自暴露；控制面
 不重复抓取，只在 `/v1/stats` 聚合展示。
 
+**W-15 实现（2026-12-19）**：`internal/telemetry.Collector` 提供有界 ring
+（默认 240 点）、1 分钟桶 rollup（默认 1440 桶/24h）、按窗口读取/降采样、
+`(kind,severity)` 事件聚合；`control.Controller` 后台轮询快照并同步
+generation、policy rules、owner miss、DNS 条目与 autorate 状态；reconcile
+记录 apply/rollback 结果与耗时。`/metrics`（及别名 `/v1/metrics`）输出上表
+全部指标，并额外输出事件聚合 `cake_control_events_total{kind,severity}`；
+`cake_control_apply_total` 的 `result` 取值包括 `ok/rejected/conflict/
+unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
+带 `_bucket{le=...}`/`_sum`/`_count`。HTTP middleware 统计所有经 handler 的
+请求（含 404/400/503）到 `cake_control_api_requests_total{method,code}`。
+
 ### 11.2 健康与 doctor
 
 `/v1/readyz` 检查：DB 可写、迁移完成、active policy 可编译、至少一个
 数据面在线（可配置为不要求）、autorate 无连续失败。`cakectl doctor` 输出：
+
+> **W-15 边界**：当前 `/v1/readyz` 只判定 reconciler 已接线且状态为
+> `applied`（否则 `503 server.not_ready`，`detail` 带 state/applied）；
+> DB 可写、迁移完成、active policy 可重新编译、数据面在线与 autorate 连续
+> 失败的联合检查尚未实现。DB 损坏/迁移失败在 `control.New` 启动路径显式
+> 报错而不是返回 ready。它不会被伪装成完整健康检查。
 
 ```
 [ok]   db: /var/lib/cake-control/state.db (wal, schema=3, size=1.2MiB)
@@ -2041,6 +2059,21 @@ cakectl db migrate
 ---
 
 ## 12. 测试策略（W-15 + 三平台 CI）
+
+> **W-15 实现边界（2026-12-19）**：已落地 telemetry ring/rollup/降采样/事件
+> 聚合、§11.1 完整 Prometheus 指标、apply/rollback 指标与事件 severity、
+> `/metrics`/`/v1/metrics`、`/v1/stats?window=`；新增基于
+> `VirtualClock`/`FakeDataPlane` 的确定性测试（无 `time.Sleep`）。CI 补齐
+> gofmt/vet/覆盖率门槛/race/四目标交叉构建/Windows 测试，并有显式
+> blocked/skipped 的 Linux netns/TUN e2e job。`scripts/e2e-netns.sh` 真实
+> 创建 netns/veth/TUN、运行真实 tun-cake 并探测其协议、启动真实
+> cake-control 检查 HTTP/指标；但上游 `fwdstack` 仍声明 packet forwarding
+> not assembled，且 `tun-cake` 1.2.0 自带 control socket 是 status/flows
+> 查询协议而非 cake-control admin JSON-line 协议，因此 G1 限速/autorate/
+> 分流/热更新/故障恢复流量断言当前显式 `blocked`（退出码 2），不伪造全绿。
+> 覆盖率门槛为非回归下限（总覆盖率 72%、`internal/telemetry` 85%），
+> “核心包 ≥85%”仍是阶段目标而非已全部达成；逐包结果见
+> [W-15 验收记录](acceptance/w15-e2e.md)。
 
 ### 12.1 测试金字塔
 
@@ -2101,6 +2134,11 @@ fwdstack 渲染：
    - 故障：杀数据面，控制面 `degraded`；重启后 reconcile；
 5. 输出 JSON 报告到 `out/e2e-<timestamp>.json`。
 
+当前脚本状态（W-15）：第 1、3 步与第 5 步真实执行；第 2 步探测上游二进制/
+能力，`fwdstack` 转发未组装或 `tun-cake` 协议不兼容时第 2、4 步对应检查
+标记 `blocked`；退出码 `0`=全部 passed，`1`=有 failed，`2`=仅
+blocked/skipped。报告字段与限制见 `docs/acceptance/w15-e2e.md`。
+
 ### 12.5 CI 矩阵
 
 | Job | Runner | 命令 | 说明 |
@@ -2117,6 +2155,11 @@ fwdstack 渲染：
 统一环境：
 
 - Go 1.23.x（tun-cake 要求 1.23.1；cake-control 用 `go 1.23`）；
+- 当前 `.github/workflows/ci.yml` 实际 job：`test`（gofmt/vet/覆盖率门槛/
+  race/smoke）、`e2e-netns`（`sudo` 运行脚本并归档 JSON 报告；blocked/
+  skipped 不失败，failed 失败）、`cross-build`（四目标矩阵）、`windows-test`
+  （`go test` + `scripts/windows-smoke.ps1` 构建检查）。arm64 原生测试、
+  Android 模拟器夜间与 fuzz 尚未接入；
 - 默认 `CGO_ENABLED=0`；只有 `linux-amd64` 的 `go test -race` 需要
   `CGO_ENABLED=1`（race runtime 依赖 cgo），其余构建/测试保持 0；
 - Windows/Android 不使用 cgo；若某依赖强制 cgo，视为阻断问题；

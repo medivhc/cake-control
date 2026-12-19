@@ -42,10 +42,16 @@ type Plan struct {
 	Calls      []Call
 }
 
+// Metrics 接收数据面 apply 次数/结果与耗时（由控制面 telemetry 实现）。
+type Metrics interface {
+	RecordApply(name string, d time.Duration, result string)
+}
+
 // Reconciler 是 desired → applied 的唯一总装层。
 type Reconciler struct {
-	mu    sync.Mutex
-	clock clock.Clock
+	mu      sync.Mutex
+	clock   clock.Clock
+	metrics Metrics
 
 	applyMu sync.Mutex
 
@@ -81,6 +87,39 @@ func New(c clock.Clock, dps []dataplane.DataPlane, st store.Store, bus *event.Bu
 		retryMax:        30 * time.Second,
 		maxAttempts:     3,
 		lastApplied:     make(map[string]map[string]dataplane.ApplyRequest),
+	}
+}
+
+// SetMetrics 注入可选指标记录器；nil 关闭记录。
+func (r *Reconciler) SetMetrics(m Metrics) {
+	r.mu.Lock()
+	r.metrics = m
+	r.mu.Unlock()
+}
+
+func (r *Reconciler) recordApply(name string, d time.Duration, result string) {
+	r.mu.Lock()
+	m := r.metrics
+	r.mu.Unlock()
+	if m != nil {
+		m.RecordApply(name, d, result)
+	}
+}
+
+func applyResultLabel(err error) string {
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, dataplane.ErrRejected), errors.Is(err, ErrInvalidPlan):
+		return "rejected"
+	case errors.Is(err, dataplane.ErrConflict):
+		return "conflict"
+	case errors.Is(err, dataplane.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
+		return "unavailable"
+	case errors.Is(err, dataplane.ErrRequiresRestart):
+		return "requires_restart"
+	default:
+		return "error"
 	}
 }
 
@@ -189,7 +228,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan Plan) error {
 
 	succeeded := make([]Call, 0, len(plan.Calls))
 	for _, call := range plan.Calls {
+		start := r.clock.Now()
 		res, err := r.applyCall(ctx, call)
+		r.recordApply(call.Plane.Name(), nonNegative(r.clock.Since(start)), applyResultLabel(err))
 		if err != nil {
 			rbErr := r.rollback(plan.Generation, succeeded)
 			r.fail(plan.Generation, call.Plane.Name(), err, rbErr)
@@ -324,11 +365,23 @@ func (r *Reconciler) rollback(failedGeneration uint64, succeeded []Call) error {
 		}
 		// 每次失败代际使用独立幂等键，避免上一次失败的 rollback 结果被缓存命中。
 		prev.IdempotencyKey = fmt.Sprintf("rollback:gen%d:%s", failedGeneration, prev.IdempotencyKey)
-		if _, err := r.applyOnce(context.Background(), Call{Plane: call.Plane, Request: prev}); err != nil {
+		start := r.clock.Now()
+		_, err := r.applyOnce(context.Background(), Call{Plane: call.Plane, Request: prev})
+		result := "rollback_ok"
+		if err != nil {
+			result = "rollback_failed"
 			errs = append(errs, fmt.Errorf("rollback %s/%s: %w", call.Plane.Name(), prev.Config.Link, err))
 		}
+		r.recordApply(call.Plane.Name(), nonNegative(r.clock.Since(start)), result)
 	}
 	return errors.Join(errs...)
+}
+
+func nonNegative(d time.Duration) time.Duration {
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 func (r *Reconciler) previous(call Call) (dataplane.ApplyRequest, bool) {
@@ -393,7 +446,11 @@ func (r *Reconciler) publish(kind string, gen uint64, msg string) {
 	if r.events == nil {
 		return
 	}
-	r.events.Publish(event.Event{At: r.clock.Now(), Kind: kind, Generation: gen, Message: msg})
+	severity := "info"
+	if kind == "apply_failed" {
+		severity = "warn"
+	}
+	r.events.Publish(event.Event{At: r.clock.Now(), Kind: kind, Severity: severity, Generation: gen, Message: msg})
 }
 
 func isTimeout(err error) bool {

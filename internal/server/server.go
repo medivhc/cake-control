@@ -63,11 +63,38 @@ func New(cfg config.Config, deps Deps) *Server {
 }
 
 // Handler 返回可挂到 Unix socket / named pipe / httptest 的 handler。
-func (s *Server) Handler() http.Handler { return s.mux }
+// 外层中间件记录 API 请求计数；认证仍由传输层/Listen 负责。
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		s.mux.ServeHTTP(rec, r)
+		if s.deps.Telemetry != nil {
+			s.deps.Telemetry.RecordAPIRequest(r.Method, rec.status)
+		}
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.wroteHeader {
+		return
+	}
+	r.wroteHeader = true
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap 让 http.ResponseController 能访问底层 ResponseWriter（Flush/Hijack）。
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // Serve 在 listener 上提供服务，ctx 取消时优雅关闭。
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
-	srv := &http.Server{Handler: s.mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)
 	go func() {
 		err := srv.Serve(ln)
@@ -106,6 +133,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/autorate", s.handleAutorateList)
 	s.mux.HandleFunc("POST /v1/autorate/{link}", s.handleAutorateSet)
 	s.mux.HandleFunc("GET /v1/stats", s.handleStats)
+	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
+	s.mux.HandleFunc("GET /v1/metrics", s.handleMetrics)
 	s.mux.HandleFunc("GET /v1/events", s.handleEvents)
 	s.mux.HandleFunc("GET /v1/audit", s.handleAudit)
 	s.mux.HandleFunc("POST /v1/db/backup", s.handleBackup)
@@ -558,10 +587,52 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusServiceUnavailable, unavailableProblem(r, "telemetry is not wired"))
 		return
 	}
+	q := r.URL.Query().Get("window")
+	var window time.Duration
+	if q != "" {
+		d, err := time.ParseDuration(q)
+		if err != nil || d <= 0 {
+			writeProblem(w, http.StatusBadRequest, apiv1.Problem{
+				Type: "https://cake-control.local/errors/invalid-request", Title: "invalid request",
+				Status: http.StatusBadRequest, Code: "stats.invalid_window",
+				Detail:   fmt.Sprintf("window must be a positive duration, got %q", q),
+				Instance: r.URL.Path,
+			})
+			return
+		}
+		window = d
+	}
 	snap, ok := s.deps.Telemetry.Latest()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"apiVersion": apiv1.APIVersion, "available": ok, "snapshot": snap,
-	})
+	rollups := s.deps.Telemetry.Rollups()
+	if window > 0 {
+		rollups = s.deps.Telemetry.RollupsWindow(window)
+	}
+	resp := map[string]any{
+		"apiVersion":  apiv1.APIVersion,
+		"available":   ok,
+		"snapshot":    snap,
+		"rollups":     rollups,
+		"history":     len(s.deps.Telemetry.History()),
+		"event_count": s.deps.Telemetry.EventCounts(),
+	}
+	if window > 0 {
+		resp["window"] = q
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleMetrics 暴露 Prometheus 文本指标（DESIGN §11.1）。
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	tm := s.deps.Telemetry
+	if tm == nil {
+		tm = telemetry.New()
+	}
+	if s.cfg.DBPath != "" {
+		tm.SetDBPath(s.cfg.DBPath)
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	tm.Prometheus(w, s.deps.Version, s.deps.Commit)
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
