@@ -139,6 +139,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/events", s.handleEvents)
 	s.mux.HandleFunc("GET /v1/audit", s.handleAudit)
 	s.mux.HandleFunc("POST /v1/db/backup", s.handleBackup)
+	s.mux.HandleFunc("POST /v1/db/verify", s.handleVerifyBackup)
 	s.mux.HandleFunc("POST /v1/dataplanes/{name}/reconnect", s.handleReconnect)
 	s.mux.HandleFunc("POST /v1/dataplanes/{name}/restart", s.handleRestart)
 }
@@ -376,7 +377,7 @@ func (s *Server) handleCreatePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	rev, err := s.deps.Store.SaveRevision(r.Context(), doc, actor(r))
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, problemFor(r, err))
+		writeProblem(w, statusForStore(err), problemFor(r, err))
 		return
 	}
 	writeJSON(w, http.StatusCreated, apiv1.ApplyResult{
@@ -452,7 +453,7 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	rev, err := s.deps.Store.SaveRevision(r.Context(), doc, actor(r))
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, problemFor(r, err))
+		writeProblem(w, statusForStore(err), problemFor(r, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, apiv1.ApplyResult{
@@ -665,6 +666,10 @@ func (s *Server) handleAutorateSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.Autorate.SetAutorate(link, req.Mode); err != nil {
+		if errors.Is(err, store.ErrReadOnly) {
+			writeProblem(w, statusForStore(err), problemFor(r, err))
+			return
+		}
 		if errors.Is(err, autorate.ErrUnknownLink) {
 			writeProblem(w, http.StatusNotFound, apiv1.Problem{
 				Type: "https://cake-control.local/errors/not-found", Title: "not found",
@@ -820,10 +825,60 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		dst = fmt.Sprintf("%s.backup-%d", s.cfg.DBPath, time.Now().Unix())
 	}
 	if err := s.deps.Store.Backup(r.Context(), dst); err != nil {
-		writeProblem(w, http.StatusInternalServerError, problemFor(r, err))
+		writeProblem(w, statusForStore(err), problemFor(r, err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": dst})
+	info, err := store.VerifyBackup(r.Context(), dst)
+	if err != nil {
+		writeProblem(w, http.StatusInternalServerError, apiv1.Problem{
+			Type: "https://cake-control.local/errors/backup-failed", Title: "backup verification failed",
+			Status: http.StatusInternalServerError, Code: "backup.verify_failed",
+			Detail: err.Error(), Instance: r.URL.Path,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "path": dst, "schema_version": info.SchemaVersion,
+		"migrations": info.Migrations, "size_bytes": info.SizeBytes, "sha256": info.SHA256,
+	})
+}
+
+// handleVerifyBackup 只读校验备份文件（integrity_check + 迁移 checksum），
+// 供恢复流程在替换 DB 前确认备份可用。
+func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request) {
+	body, err := readLimited(r)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, problemFor(r, err))
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeProblem(w, http.StatusBadRequest, problemFor(r, err))
+		return
+	}
+	if strings.TrimSpace(req.Path) == "" {
+		writeProblem(w, http.StatusBadRequest, apiv1.Problem{
+			Type: "https://cake-control.local/errors/invalid-request", Title: "invalid request",
+			Status: http.StatusBadRequest, Code: "backup.path_required",
+			Detail: "provide {\"path\": ...} pointing to a cake-control backup", Instance: r.URL.Path,
+		})
+		return
+	}
+	info, err := store.VerifyBackup(r.Context(), req.Path)
+	if err != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, apiv1.Problem{
+			Type: "https://cake-control.local/errors/backup-invalid", Title: "invalid backup",
+			Status: http.StatusUnprocessableEntity, Code: "backup.invalid",
+			Detail: err.Error(), Instance: r.URL.Path,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "path": info.Path, "schema_version": info.SchemaVersion,
+		"migrations": info.Migrations, "size_bytes": info.SizeBytes, "sha256": info.SHA256,
+	})
 }
 
 func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
@@ -1006,6 +1061,8 @@ func statusForStore(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, store.ErrStaleGeneration):
 		return http.StatusConflict
+	case errors.Is(err, store.ErrReadOnly):
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}
@@ -1018,6 +1075,8 @@ func problemFor(r *http.Request, err error) apiv1.Problem {
 		code = "server.not_found"
 	} else if status == http.StatusConflict {
 		code = "server.conflict"
+	} else if errors.Is(err, store.ErrReadOnly) {
+		code = "server.degraded_readonly"
 	}
 	return apiv1.Problem{
 		Type:     "https://cake-control.local/errors/" + strings.ReplaceAll(code, ".", "-"),

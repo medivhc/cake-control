@@ -12,7 +12,7 @@
 >   `cobalt_should_drop()`；
 > - RFC 8289（CoDel）、RFC 8290（FQ-CoDel）与 CoDel 原论文。
 >
-> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-16 实现以本文的接口、不变量
+> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-17 实现以本文的接口、不变量
 > 与验收口径为准。若实现时发现与 tun-cake / fwdstack 的真实语义冲突，以源码
 > 语义为准，并在进度中提出修订，不得静默改变契约。
 
@@ -305,14 +305,19 @@ tuncake/fwdstack Snapshot ──► telemetry (per 250ms/1s)
 | apply 被数据面拒绝 | 保持上一 applied generation；记录诊断；不重试不可恢复错误（`invalid_argument`） |
 | apply 超时 | 用 admin `describe`（进程内用 `Capabilities`）对账；若已生效则标记 applied，否则重试；幂等键防重复 |
 | DB 写失败 | API 返回 5xx；内存 desired 不前进；不调用数据面 |
-| DB 损坏/不可打开 | 进入 `degraded_readonly`，加载 `last_good.json`；拒绝写 API；`doctor` 报错 |
+| DB 损坏/不可打开 | 进入 `degraded_readonly`，加载 `last_good.json`；写 API 返回 `503 server.degraded_readonly`；`/v1/readyz` 与 `doctor` 报错 |
 | 控制面崩溃 | 数据面保持最后一版；重启后从 DB + last_good 恢复并 reconcile |
 | 部分数据面成功 | 按逆序回滚已成功的数据面到上一 generation；回滚失败则 `failed`，需人工 |
 | 时钟回拨 | 只用单调时钟；SQLite 墙钟仅展示；检测到负 elapsed 时丢弃该样本 |
 
-**last_good.json**：每次 apply 成功后原子写入（临时文件 + fsync + rename），
-内容为 `{generation, hash, policy_id, revision, compiled_at, configs:{...}}`。
-它不是第二真源，只用于 DB 不可用时的 fail-static 展示/降级启动。
+**last_good.json**：每次策略/对账 apply 成功后原子写入（同目录临时文件 +
+fsync + rename + 目录 fsync；autorate rate-only apply 成功后同步更新对应
+config），内容为 `{generation, hash, policy_id, revision, compiled_at,
+configs:{"<plane>/<link>": dataplane.Config}}`。它不是第二真源，只用于 DB
+不可用时的 fail-static 展示/降级启动：`control.New` 打开/迁移 DB 失败时读取
+快照并构造只读 `LastGoodStore`（`/v1/state` 显示 `degraded_readonly`、
+策略列表/events/audit 只读可用，写操作与备份返回 `503
+server.degraded_readonly`，不连接或修改数据面）。
 
 ---
 
@@ -927,7 +932,7 @@ CREATE INDEX events_ts_idx ON events(ts_ms);
 最新、从上一版本迁移到最新、重复执行幂等。迁移文件 checksum 不符时拒绝
 启动（防止手改）。
 
-**保留策略**（默认，可在 `settings` 覆盖）：
+**保留策略**（默认，可由运行时配置 `retention` 覆盖，0=使用内置默认）：
 
 | 表 | 保留 |
 |---|---|
@@ -937,12 +942,21 @@ CREATE INDEX events_ts_idx ON events(ts_ms);
 | `telemetry_rollup` | 90 天（1 分钟桶） |
 | `policy_versions` | 永久（策略历史小） |
 
-清理任务每小时一次，`DELETE ... WHERE ... LIMIT 1000` 分批，避免长事务；
-每 7 天 `PRAGMA incremental_vacuum`。
+W-17 已接入后台清理：`control.Start`（即使无数据面）立即执行一次并按小时
+调度，按 `rowid` 分批 `DELETE ... LIMIT 1000`（每批独立提交，避免长事务），
+删除行数写入 `maintenance.prune` 事件；失败写 `maintenance.prune_failed`
+不崩溃。迁移时把新/旧库切换为 `auto_vacuum=INCREMENTAL`（旧库执行一次
+`VACUUM`），此后每 7 天执行 `PRAGMA incremental_vacuum(64)`，失败记录
+`maintenance.vacuum_failed`。
 
-**备份**：`VACUUM INTO '<tmp>'` + 原子 rename；或 SQLite Online Backup API。
-备份包含 schema 版本与 checksum；恢复时校验后启动。API `POST /v1/db/backup`
-（仅本机管理员）与 CLI `cakectl db backup`。
+**备份**：`VACUUM INTO '<tmp>'` → 0600 → fsync → 只读校验（`PRAGMA
+integrity_check` + 嵌入迁移版本/checksum）→ 原子 rename + 目录 fsync。
+备份包含 schema 版本与 checksum；`POST /v1/db/backup` 返回 `path`、
+`schema_version`、`migrations`、`size_bytes`、`sha256`；`POST /v1/db/verify`
+（`{"path":...}`）只读校验已有备份，故障返回 `422 backup.invalid`。
+恢复仍为人工流程：停止服务 → `cakectl db verify --file PATH`（或
+`POST /v1/db/verify`）→ 替换 DB → 启动 reconcile。CLI 另提供
+`cakectl db backup --to PATH`。
 
 ### 5.3 Store 接口
 
@@ -1743,9 +1757,10 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
 > `go-winio`）、YAML/JSON 配置、daemon/cakectl 接线、dataplane supervisor
 > 退避重连、telemetry 轮询与 Android 嵌入式生命周期。真实平台 FlowOwner
 > （netlink+/proc、IP Helper、`getConnectionOwnerUid`）、DNS 代理、
-> `wintun`/Android `FromFD` 数据面后端与 `last_good.json` fail-static 尚未
-> 实现；Windows/Android 运行期行为未在对应真机/runner 验证。详见
-> [PLATFORMS.md](PLATFORMS.md) 与 [W-14 验收记录](acceptance/w14-platform.md)。
+> `wintun`/Android `FromFD` 数据面后端尚未实现；`last_good.json` fail-static
+> 由 W-17 补齐（见 §2.4/§5.2）；Windows/Android 运行期行为未在对应真机/
+> runner 验证。详见 [PLATFORMS.md](PLATFORMS.md) 与
+> [W-14 验收记录](acceptance/w14-platform.md)。
 
 ### 9.1 能力矩阵
 
@@ -1964,6 +1979,7 @@ cakectl events --follow
 cakectl audit --since 1h
 cakectl doctor
 cakectl db backup --to /var/backups/cake-control.db
+cakectl db verify --file /var/backups/cake-control.db
 cakectl db migrate
 ```
 
@@ -2038,8 +2054,10 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > 5) `autorate.Controller` 无任何链路存在连续 apply 失败或 fail-safe 关闭。
 >
 > `store.ReadyChecker` 是可选接口，不改变既有 `store.Store` 接口与替身；
-> 不支持探针的 store 明确返回 503。DB 损坏/迁移失败在 `control.New` 启动
-> 路径仍显式报错；`last_good.json` fail-static 尚未实现。
+> 不支持探针的 store 明确返回 503。W-17 起 DB 损坏/迁移失败时若存在
+> `last_good.json`，`control.New` 进入 `degraded_readonly`，`/v1/readyz`
+> 返回 `503`（`state=degraded_readonly`），无快照时仍显式启动失败；详见
+> §2.4/§5.2。
 
 ```
 [ok]   db: /var/lib/cake-control/state.db (wal, schema=3, size=1.2MiB)
@@ -2092,6 +2110,12 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > 而 `blocked`（退出码 2）。逐包结果见
 > [W-16 验收记录](acceptance/w16-readyz.md) 与
 > [W-15 验收记录](acceptance/w15-e2e.md)。
+>
+> **W-17 数据生命周期与 fail-static（2026-12-19）**：保留清理任务、
+> `incremental_vacuum`、备份 fsync/校验/verify API/CLI、`last_good.json`
+> 原子写入与 `degraded_readonly` 降级启动已完成并有确定性单测覆盖；数据面
+> 真实流量与平台运行期边界仍与 W-14/W-15/W-16 相同（G1 blocked）。
+> 详见 [W-17 验收记录](acceptance/w17-lifecycle.md)。
 
 ### 12.1 测试金字塔
 
@@ -2370,6 +2394,7 @@ W-02 验收自检：
 | W-14 | Linux/Windows/Android 适配、路径/权限/服务 | §9 | 三平台构建；Windows 服务冒烟；Android AAR |
 | W-15 | e2e、故障注入、性能、CI | §10, §11, §12 | G1 场景全绿；指标门槛 |
 | W-16 | readyz 联合健康、覆盖率加固、诚实 G1 边界 | §10, §11.2, §12 | 联合检查失败分支确定性验证；门槛收紧不伪报 G1 |
+| W-17 | 保留清理、备份校验、last_good fail-static | §2.4, §5.2, §11.4 | 清理/备份/降级只读确定性验证；不伪造 G1 |
 
 ---
 

@@ -1,10 +1,11 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
 `501 server.not_implemented`。W-15 新增 `/metrics`、`/v1/metrics` 与
 `/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”；W-16 补齐
-`/v1/readyz` 联合健康检查，详见“健康检查（W-16）”。
+`/v1/readyz` 联合健康检查，详见“健康检查（W-16）”；W-17 接入保留清理、
+备份校验端点与 `last_good.json` 只读降级，详见“数据生命周期（W-17）”。
 
 ## 基础端点
 
@@ -60,7 +61,8 @@ generation，并返回 warning，不伪造 `applied`。
 | GET | `/metrics`、`/v1/metrics` | Prometheus 文本指标（DESIGN §11.1 + `cake_control_events_total`） |
 | GET | `/v1/events` | 最近事件，`?limit=` 默认 100、上限 1000 |
 | GET | `/v1/audit` | 审计链，支持 `actor/action/object_type/object_id/since/until/limit` |
-| POST | `/v1/db/backup` | `{"path":...}` 或使用 `db_path.backup-<unix>`；SQLite 在线备份 |
+| POST | `/v1/db/backup` | `{"path":...}` 或使用 `db_path.backup-<unix>`；SQLite 在线备份并校验，返回 `schema_version/migrations/size_bytes/sha256` |
+| POST | `/v1/db/verify` | `{"path":...}` 只读校验备份（integrity_check + 迁移 checksum），成功 `200`，无效 `422 backup.invalid` |
 | POST | `/v1/dataplanes/{name}/reconnect` | `hello/describe` 重新协商并返回 capabilities |
 | POST | `/v1/dataplanes/{name}/restart` | 控制面不自动重启数据面；返回 `409 dataplane.restart_requires_operator` |
 
@@ -197,7 +199,8 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   未指定且平台默认配置存在时加载默认路径。`--db/--listen/--socket/--dataplane`
   可覆盖对应字段。`tick_ms`/`apply_timeout_ms` 传入控制器后台循环与 apply
   超时；`require_dataplane`（默认 `true`）控制 `/v1/readyz` 是否要求至少一个
-  数据面在线；`retention` 仅校验，清理任务尚未接入。
+  数据面在线；`retention` 传入控制器保留清理任务（启动立即执行一次，之后每小时
+  分批清理，字段 0 使用默认 180/30/7/90 天），变更需重启。
 - **信号/服务生命周期**：
   - Linux：`SIGTERM/SIGINT` 优雅关闭（先停 HTTP server，再停后台循环、
     关闭数据面/DB）；`SIGHUP` 调用配置重载；`NOTIFY_SOCKET` 存在时在
@@ -223,6 +226,23 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   错误并退出 1；`cakectl db migrate`（迁移在 daemon 启动时自动执行，无在线
   迁移端点）返回明确错误并退出 1。
 
+## 数据生命周期（W-17）
+
+- **retention 清理**：`control.Start` 启动时立即执行一次 `Prune`，随后每小时
+  一次；`audit_log`/`events`/`autorate_samples`/`telemetry_rollup` 按配置天数
+  （默认 180/30/7/90，0 使用默认）分批 1000 行删除，`policy_versions` 永久
+  保留。删除事件写 `maintenance.prune`；每 7 天执行 `incremental_vacuum`。
+- **备份**：`POST /v1/db/backup` 在 `VACUUM INTO` 后执行 fsync、只读
+  integrity_check 与迁移 checksum 校验，再原子 rename；成功响应：
+  `{"ok":true,"path":...,"schema_version":N,"migrations":N,"size_bytes":N,"sha256":"..."}`。
+  `POST /v1/db/verify` 校验已有备份；恢复仍由运维停止服务、替换 DB 后启动。
+- **last_good.json fail-static**：策略/对账 apply 成功后原子写入数据库同目录
+  `last_good.json`（autorate 成功后更新 config）。SQLite 损坏/迁移失败且
+  快照可读时，控制面进入 `degraded_readonly`：`GET /v1/state` 返回快照
+  状态与 `status="degraded_readonly"`，策略列表/events/audit 只读可用，
+  写 API 与备份返回 `503`（`code=server.degraded_readonly`），`/v1/readyz`
+  返回 `503`（`detail` 含 `degraded_readonly`）；无快照时启动仍失败。
+
 ## cakectl CLI（W-14）
 
 `cakectl` 已接线 `docs/DESIGN.md §10.4` 的子命令：
@@ -241,7 +261,8 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 | `events [--limit N]` | GET `/v1/events`；`--follow` 明确不支持 |
 | `audit [--since 1h] [--limit N] [--action A] [--actor A]` | `--since` 支持 duration 或 RFC3339，转换为 `since` 查询参数 |
 | `doctor` | 汇总 version/readyz/state/数据面能力/本地平台能力；readyz 非 200 退出 1，服务不可达退出 3 |
-| `db backup --to PATH` | POST `/v1/db/backup`（文件由服务端写出，0600） |
+| `db backup --to PATH` | POST `/v1/db/backup`（文件由服务端写出，0600，返回校验摘要） |
+| `db verify --file PATH` | POST `/v1/db/verify` 只读校验服务端主机上的备份文件 |
 | `db migrate` | 明确不支持在线迁移，退出 1 |
 | `version` / `help` | 本地输出 |
 

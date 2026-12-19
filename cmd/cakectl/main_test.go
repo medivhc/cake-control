@@ -179,6 +179,7 @@ func TestAutorateFilterAuditQueryAndDBBackup(t *testing.T) {
 	var mu sync.Mutex
 	queries := map[string]url.Values{}
 	var backupBody string
+	var verifyBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		queries[r.Method+" "+r.URL.Path] = r.URL.Query()
@@ -204,6 +205,12 @@ func TestAutorateFilterAuditQueryAndDBBackup(t *testing.T) {
 			backupBody = string(body)
 			mu.Unlock()
 			_, _ = w.Write([]byte(`{"ok":true,"path":"/tmp/b.db"}`))
+		case "/v1/db/verify":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			verifyBody = string(body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true,"path":"/tmp/b.db","schema_version":1}`))
 		case "/v1/policies/fixture":
 			_, _ = w.Write([]byte(`{"apiVersion":"cake-control/v1","id":"fixture"}`))
 		case "/v1/policies/fixture/revisions":
@@ -259,6 +266,17 @@ func TestAutorateFilterAuditQueryAndDBBackup(t *testing.T) {
 	mu.Unlock()
 	if !strings.Contains(gotBackup, `"/tmp/b.db"`) {
 		t.Fatalf("backup body = %s", gotBackup)
+	}
+	out.Reset()
+	code = runWithIO([]string{"db", "verify", "--file", "/tmp/b.db", "--server", srv.URL}, &out, &errOut)
+	if code != exitOK {
+		t.Fatalf("verify code=%d err=%s", code, errOut.String())
+	}
+	mu.Lock()
+	gotVerify := verifyBody
+	mu.Unlock()
+	if !strings.Contains(gotVerify, `"/tmp/b.db"`) {
+		t.Fatalf("verify body = %s", gotVerify)
 	}
 	out.Reset()
 	code = runWithIO([]string{"link", "ls", "--server", srv.URL}, &out, &errOut)

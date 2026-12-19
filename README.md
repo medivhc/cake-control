@@ -3,18 +3,21 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-16 readyz 联合健康检查 / 覆盖率加固**。在 W-15 可观测性与
-e2e/CI 基础上，`/v1/readyz` 现在联合检查 reconciler applied、SQLite 可写与
-迁移完整、active policy 可重新编译、至少一个数据面在线（`require_dataplane`
-默认开启，可显式关闭）以及 autorate 无连续 apply 失败；任一失败返回
-`503 server.not_ready` 并在 detail 中给出原因。补强了 clock/event/pipe/
-platform/tuncake inproc/store/autorate/server 的确定性测试，总覆盖率门槛从
-72% 收紧到 75%（当前 75.45%）。真实平台 FlowOwner、DNS 代理、`wintun`/
-Android `FromFD` 数据面后端与 `last_good.json` fail-static 仍未实现；
+当前状态：**W-17 数据生命周期与 fail-static 恢复**。在 W-16 联合健康检查
+基础上，落地 retention 定期清理（启动即清理、每小时分批删除、默认
+audit 180d/events 30d/samples 7d/telemetry 90d，配置 `retention` 生效）与
+每 7 天 `PRAGMA incremental_vacuum`；备份 `VACUUM INTO` 增加校验+fsync+原子
+rename，`POST /v1/db/backup` 返回 schema/大小/SHA-256，新增
+`POST /v1/db/verify` 与 `cakectl db verify --file PATH`；每次 apply 成功后
+原子写 `last_good.json`，SQLite 损坏/不可打开时进入 `degraded_readonly`：
+加载快照展示只读状态、写 API 返回 `503 server.degraded_readonly`、readyz
+报错。总覆盖率 76.06%（门槛 75%）。真实平台 FlowOwner、DNS 代理、
+`wintun`/Android `FromFD`、Windows pipe deadline、mTLS 仍未实现；
 `fwdstack` 包转发未组装、`tun-cake` control socket 协议不兼容，G1 真实流量
 e2e 继续诚实标记 blocked（不伪造全绿）。设计基线见
 [docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
 [docs/PLATFORMS.md](docs/PLATFORMS.md)、
+[W-17 验收记录](docs/acceptance/w17-lifecycle.md)、
 [W-16 验收记录](docs/acceptance/w16-readyz.md) 与
 [W-15 验收记录](docs/acceptance/w15-e2e.md)。
 
@@ -87,7 +90,7 @@ go run ./cmd/cakectl version
 | `mobile` | gomobile 嵌入式生命周期导出（Start/Stop/Version） |
 | `internal/policy` | 策略模型、默认值、校验/编译 |
 | `internal/rules` | app/domain/CIDR/port 规则与 FlowOwner/DNS |
-| `internal/store` | SQLite 唯一真源、迁移、审计 |
+| `internal/store` | SQLite 唯一真源、迁移、审计、保留清理、备份校验、last_good 降级存储 |
 | `internal/autorate` | CAKE 峰值 + RTT/CoDel 控制律 |
 | `internal/reconcile` | desired → applied、回滚、退避与 apply/rollback 指标 |
 | `internal/telemetry` | 快照 ring/1m rollup/降采样、事件聚合、`/metrics` 指标 |
@@ -105,6 +108,7 @@ go run ./cmd/cakectl version
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
 - [HTTP API 与 CLI](docs/API.md)
+- [W-17 数据生命周期/fail-static 验收记录](docs/acceptance/w17-lifecycle.md)
 - [W-16 readyz/覆盖率验收记录](docs/acceptance/w16-readyz.md)
 - [W-15 e2e/可观测性验收记录](docs/acceptance/w15-e2e.md)
 - [W-14 验收记录](docs/acceptance/w14-platform.md)
