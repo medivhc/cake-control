@@ -1,9 +1,12 @@
-# 三平台支持（W-14 控制面平台集成）
+# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性）
 
 状态：W-14 已交付**控制面侧**平台集成：daemon/CLI 接线、本地认证、服务
-生命周期、配置加载与交叉构建；**真实数据面平台适配仍未实现**（见下方
+生命周期、配置加载与交叉构建；W-15 补齐 telemetry、Prometheus 指标、
+覆盖率门槛、CI 矩阵与诚实报 blocked/skipped 的 Linux netns/TUN e2e。
+**真实数据面平台适配与上游 G1 流量场景仍未实现/验证**（见下方
 “未实现/未验证”）。设计能力矩阵以 [DESIGN.md §9](DESIGN.md#9-平台集成w-14)
-为准，验收记录见 [acceptance/w14-platform.md](acceptance/w14-platform.md)。
+为准，验收记录见 [acceptance/w14-platform.md](acceptance/w14-platform.md)
+与 [acceptance/w15-e2e.md](acceptance/w15-e2e.md)。
 
 ## 构建矩阵
 
@@ -40,7 +43,8 @@ Windows 端点由 `platform.DefaultPaths()` 给出，CLI/daemon 可通过 `--soc
 | 配置 | YAML/JSON，`Config.Load` | 同 | 由 `mobile.Start` 注入 | 见 `internal/config` |
 | 控制面 server | `control.Controller.Handler` + `server.Listen` | 同（named pipe listener） | 通过 Go handler | handler 在 httptest 可直接测 |
 | 数据面监督 | `internal/dataplane.Registry/Supervisor` 退避重连/事件 | 同 | 同 | 1s→30s 指数退避，VirtualClock 单测 |
-| telemetry 轮询 | `control.Start` 周期 `Snapshot`→`/v1/stats` | 同 | 同 | 无数据面时 `available=false` |
+| telemetry 轮询/指标 | `control.Start` 周期 `Snapshot`→`/v1/stats`、`/metrics` | 同 | 同 | ring/1m rollup/降采样/事件聚合与 §11.1 指标；无数据面时 `available=false` |
+| CI/测试 | `scripts/check.sh` + GitHub Actions | `windows-test` job（交叉构建与单测） | `cross-build` matrix（Android/arm64） | 覆盖率门槛、race、四目标构建；Windows/Android 运行期冒烟未验证 |
 | CLI | `cakectl` 本地 socket / `--server --token` | 本地 pipe / TCP 开发模式 | 不适用（库形态） | 见 `docs/API.md` |
 
 ### Linux systemd 示例（Type=notify 可选）
@@ -91,6 +95,26 @@ WantedBy=multi-user.target
   尝试生成 AAR；真实 `VpnService`、`ParcelFileDescriptor` fd 注入、
   `protect()` 上游 socket 与 DNS 代理尚未接线。
 
+## Linux netns/TUN e2e 与 CI（W-15）
+
+- `scripts/e2e-netns.sh`：需要 root、`ip`、`/dev/net/tun`；真实创建 netns +
+  veth + TUN，运行真实 `tun-cake` 并探测其 control socket，启动真实
+  `cake-control` 验证 `/v1/healthz`、`/v1/version`、`/v1/state`、`/v1/stats`
+  与 `/metrics`，输出结构化 JSON 报告 `out/e2e-<timestamp>.json`（退出码
+  `0` 全部 passed、`1` 有 failed、`2` 仅 blocked/skipped）。
+- 当前上游边界：`fwdstack` 明确 “packet forwarding is not assembled in this
+  build”，`tun-cake` 1.2.0 的 control socket 是 `status`/`flows` 查询协议而
+  非 cake-control `hello/describe/apply/snapshot` admin JSON-line 协议，因此
+  G1 限速/autorate/分流/热更新/故障恢复流量检查显式 `blocked`；脚本仍会
+  执行并通过可运行的环境/控制面冒烟，但整体退出 2，不伪报全绿。
+- `scripts/coverage-gate.sh`：运行全量测试并输出逐包覆盖率；非回归门槛为
+  总覆盖率 ≥72% 且 `internal/telemetry` ≥85%（核心包 ≥85% 仍是阶段目标）。
+- `.github/workflows/ci.yml`：`test`（gofmt/vet/覆盖率门槛/race/smoke）、
+  `e2e-netns`（`sudo` 执行、归档报告，blocked/skipped 以 notice 标注但不
+  失败，failed 失败）、`cross-build`（linux/amd64、linux/arm64、
+  windows/amd64、android/arm64，`CGO_ENABLED=0`）、`windows-test`
+  （`go test ./...` + `scripts/windows-smoke.ps1` 构建检查）。
+
 ## 未实现 / 明确限制
 
 - **真实 FlowOwner**：Linux netlink diag + `/proc`、Windows IP Helper
@@ -108,6 +132,14 @@ WantedBy=multi-user.target
   deadline；当前 `pipeConn.Set*Deadline` 为 no-op，请求体 1MiB 上限仍由
   handler 强制。需真实 Windows 测试后补齐。
 - **mTLS/远程模式**：配置仅允许 loopback TCP 开发模式，远程 mTLS 未实现。
+- **G1 真实流量 e2e**：`fwdstack` 包转发未组装、`tun-cake` admin 协议不兼容，
+  限速/autorate/分流/热更新/故障恢复真实流量断言尚未运行；当前只验证
+  netns/veth/TUN 准备、真实 `tun-cake` 启动与 status、真实
+  `cake-control` 控制面/指标冒烟。
+- **readyz 联合健康**：仅检查 reconciler `applied`，未联合检查 DB 可写、
+  迁移、active policy 重编译、数据面在线与 autorate 连续失败。
+- **覆盖率目标**：当前总覆盖率约 73%，仅总覆盖率 72% 与 telemetry 85% 为
+  CI 门槛；多个核心包（server/store/platform/tuncake 等）仍低于 85%。
 - **run-time 验证**：本环境为 Linux/amd64，只完成了交叉构建与 Linux
   单测/竞态测试；Windows Service/named pipe、Android AAR/VpnService 与
   systemd 实际启动需在对应 runner/真机验证。

@@ -9,6 +9,7 @@ import (
 type Event struct {
 	At         time.Time
 	Kind       string
+	Severity   string
 	Generation uint64
 	Link       string
 	Message    string
@@ -16,9 +17,10 @@ type Event struct {
 
 // Bus 是带缓冲、非阻塞发布的事件总线。
 type Bus struct {
-	mu     sync.Mutex
-	subs   map[chan Event]struct{}
-	closed bool
+	mu       sync.Mutex
+	subs     map[chan Event]struct{}
+	observer func(Event)
+	closed   bool
 }
 
 // NewBus 创建事件总线。
@@ -53,21 +55,34 @@ func (b *Bus) Unsubscribe(ch <-chan Event) {
 	}
 }
 
+// SetObserver 设置同步事件观察者（用于 telemetry 聚合）；observer 在总线锁外
+// 调用，不得阻塞或反向调用 Publish。nil 清除观察者。
+func (b *Bus) SetObserver(fn func(Event)) {
+	b.mu.Lock()
+	b.observer = fn
+	b.mu.Unlock()
+}
+
 // Publish 非阻塞地广播事件；慢订阅者会丢事件而不是阻塞 apply。
 func (b *Bus) Publish(e Event) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
+		b.mu.Unlock()
 		return
 	}
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
+	obs := b.observer
 	for ch := range b.subs {
 		select {
 		case ch <- e:
 		default:
 		}
+	}
+	b.mu.Unlock()
+	if obs != nil {
+		obs(e)
 	}
 }
 

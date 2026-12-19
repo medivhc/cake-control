@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -144,8 +145,9 @@ type Controller struct {
 	telemetry *telemetry.Collector
 	registry  *dpreg.Registry
 
-	rulesMu sync.RWMutex
-	program *rules.Program
+	rulesMu       sync.RWMutex
+	program       *rules.Program
+	ownerMissBase uint64
 }
 
 type arLastState struct {
@@ -186,7 +188,12 @@ func New(opts Options) (*Controller, error) {
 	if tick <= 0 {
 		tick = autorate.DefaultTick
 	}
+	tm := telemetry.New()
+	tm.SetDBPath(opts.DBPath)
 	bus := event.NewBus()
+	bus.SetObserver(func(e event.Event) {
+		tm.ObserveEvent(e.Kind, e.Severity, e.At)
+	})
 	reg := dpreg.NewRegistry()
 	reg.SetEventBus(bus)
 	if opts.DataPlane != nil {
@@ -196,6 +203,7 @@ func New(opts Options) (*Controller, error) {
 		}
 	}
 	reconciler := reconcile.New(clk, dps, st, bus)
+	reconciler.SetMetrics(tm)
 	if opts.ApplyTimeout > 0 {
 		reconciler.SetTimeouts(opts.ApplyTimeout, 0)
 	}
@@ -211,7 +219,7 @@ func New(opts Options) (*Controller, error) {
 		arOverrides: make(map[string]autorate.Mode),
 		arLast:      make(map[string]arLastState),
 		dbPath:      opts.DBPath,
-		telemetry:   telemetry.New(),
+		telemetry:   tm,
 		registry:    reg,
 	}, nil
 }
@@ -281,11 +289,45 @@ func (c *Controller) pollTelemetry(ctx context.Context) {
 	if c.dataplane == nil || c.telemetry == nil {
 		return
 	}
-	snap, err := c.dataplane.Snapshot(ctx)
-	if err != nil {
+	if snap, err := c.dataplane.Snapshot(ctx); err == nil {
+		c.telemetry.Observe(snap)
+	}
+	c.syncObservability()
+}
+
+// syncObservability 把 reconciler/规则程序的当前状态同步到 Prometheus 指标。
+// 不访问网络、不阻塞热路径；由控制面操作与后台维护循环调用。
+func (c *Controller) syncObservability() {
+	if c.telemetry == nil {
 		return
 	}
-	c.telemetry.Observe(snap)
+	if c.reconciler != nil {
+		st := c.reconciler.Status()
+		c.telemetry.SetGenerations(st.Generation, st.AppliedGeneration)
+	}
+	c.rulesMu.RLock()
+	p := c.program
+	baseMiss := c.ownerMissBase
+	c.rulesMu.RUnlock()
+	if p == nil {
+		c.telemetry.SetDNSEntries("default", 0)
+		return
+	}
+	c.telemetry.SetPolicyRules(p.PolicyID, len(p.Rules))
+	// owner_miss_total 是进程级单调计数：替换程序时把旧程序的 miss 累加到基数。
+	c.telemetry.SetOwnerMiss(runtime.GOOS, baseMiss+p.OwnerMissCount())
+	if p.DNS != nil {
+		c.telemetry.SetDNSEntries("default", p.DNS.Len())
+	} else {
+		c.telemetry.SetDNSEntries("default", 0)
+	}
+}
+
+func (c *Controller) recordAutorateMetric(link string, st store.AutorateState) {
+	if c.telemetry == nil || link == "" {
+		return
+	}
+	c.telemetry.SetAutorate(link, st.State, st.RateBps, st.PeakBps)
 }
 
 func (c *Controller) tryReconcile(ctx context.Context, force bool) error {
@@ -303,6 +345,7 @@ func (c *Controller) tryReconcile(ctx context.Context, force bool) error {
 		return nil
 	}
 	err := c.reconcilePending(ctx)
+	c.syncObservability()
 	c.bgMu.Lock()
 	if err != nil {
 		delay := c.reconcileDelay
@@ -382,6 +425,7 @@ func (c *Controller) reconcilePending(ctx context.Context) error {
 	if err := c.reconciler.Apply(ctx, plan); err != nil {
 		return err
 	}
+	c.syncObservability()
 	c.syncAutoratePolicies(ctx, doc, compiled, c.clock.Now())
 	return nil
 }
@@ -541,16 +585,18 @@ func (c *Controller) SetAutorate(link string, mode string) error {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if _, err := c.saveAutorateState(ctx, link, m, cfg, cl, nil, now); err != nil {
+	st, err := c.saveAutorateState(ctx, link, m, cfg, cl, nil, now)
+	if err != nil {
 		return err
 	}
+	c.recordAutorateMetric(link, st)
 	detail, _ := json.Marshal(map[string]any{"mode": string(m)})
 	msg := fmt.Sprintf("link %s autorate mode set to %s", link, m)
 	_ = c.store.AppendEvent(ctx, store.Event{
 		At: now, Severity: "info", Code: "autorate.mode", Message: msg,
 		LinkID: link, DetailJSON: string(detail),
 	})
-	c.events.Publish(event.Event{At: now, Kind: "autorate.mode", Link: link, Message: msg})
+	c.events.Publish(event.Event{At: now, Kind: "autorate.mode", Severity: "info", Link: link, Message: msg})
 	return nil
 }
 
@@ -653,7 +699,9 @@ func (c *Controller) syncAutoratePolicies(ctx context.Context, doc policy.Docume
 		}
 		c.arMu.Unlock()
 		c.ar.SetPolicy(link, autoratePolicy(mode, cfg))
-		_, _ = c.saveAutorateState(ctx, link, mode, cfg, cl, nil, now)
+		if st, err := c.saveAutorateState(ctx, link, mode, cfg, cl, nil, now); err == nil {
+			c.recordAutorateMetric(link, st)
+		}
 	}
 }
 
@@ -903,8 +951,10 @@ func (c *Controller) stepAutorate(ctx context.Context) (int, error) {
 			}
 		}
 
-		if _, err := c.saveAutorateState(ctx, link, mode, cfg, cl, &sample, now); err != nil {
+		if st, err := c.saveAutorateState(ctx, link, mode, cfg, cl, &sample, now); err != nil {
 			errs = append(errs, err)
+		} else {
+			c.recordAutorateMetric(link, st)
 		}
 		c.appendAutorateSample(ctx, now, link, sample)
 		c.recordAutorateChange(ctx, now, link, mode, &sample, dec, applyErr != nil)
@@ -1061,6 +1111,9 @@ func (c *Controller) recordAutorateChange(
 	prev, hadPrev := c.arLast[link]
 	c.arLast[link] = cur
 	c.arMu.Unlock()
+	if hadPrev && prev.RateBps != cur.RateBps && c.telemetry != nil {
+		c.telemetry.RecordAutorateChange(link, cur.RateBps > prev.RateBps)
+	}
 	if hadPrev && prev == cur {
 		return
 	}
@@ -1086,12 +1139,11 @@ func (c *Controller) appendAutorateEvent(
 		At: now, Severity: severity, Code: code, Message: message,
 		LinkID: link, DetailJSON: string(data),
 	})
-	c.events.Publish(event.Event{At: now, Kind: code, Link: link, Message: message})
+	c.events.Publish(event.Event{At: now, Kind: code, Severity: severity, Link: link, Message: message})
 }
 
 func (c *Controller) publishEvent(code, link, severity, message string) {
-	_ = severity
-	c.events.Publish(event.Event{Kind: code, Link: link, Message: message})
+	c.events.Publish(event.Event{Kind: code, Severity: severity, Link: link, Message: message})
 }
 
 // ActivatePolicy 编译指定 revision、产生 generation 并同步 apply 到数据面。
@@ -1142,6 +1194,7 @@ func (c *Controller) ActivatePolicy(ctx context.Context, id string, rev int64) (
 		return apiv1.ApplyResult{APIVersion: apiv1.APIVersion, ID: id, Revision: rev}, err
 	}
 	c.setProgram(compiled.Program)
+	c.syncObservability()
 	c.syncAutoratePolicies(ctx, doc, compiled, c.clock.Now())
 	out := apiv1.ApplyResult{
 		APIVersion: apiv1.APIVersion,
@@ -1166,12 +1219,14 @@ func (c *Controller) ActivatePolicy(ctx context.Context, id string, rev int64) (
 
 	plan := c.buildPlan(uint64(gen), out.Hash, id, rev, doc, compiled, caps, "policy")
 	if err := c.reconciler.Apply(ctx, plan); err != nil {
+		c.syncObservability()
 		st := c.reconciler.Status()
 		out.Status = string(st.State)
 		out.AppliedGeneration = st.AppliedGeneration
 		out.RequiresRestart = st.RequiresRestart
 		return out, err
 	}
+	c.syncObservability()
 	st := c.reconciler.Status()
 	out.Status = string(st.State)
 	out.AppliedGeneration = st.AppliedGeneration
@@ -1238,8 +1293,12 @@ func (c *Controller) buildPlan(
 
 func (c *Controller) setProgram(p *rules.Program) {
 	c.rulesMu.Lock()
+	if c.program != nil {
+		c.ownerMissBase += c.program.OwnerMissCount()
+	}
 	c.program = p
 	c.rulesMu.Unlock()
+	c.syncObservability()
 }
 
 // ObserveDNS 把 DNS 应答写入当前 active 规则程序的 domain→IP 表。
@@ -1252,6 +1311,7 @@ func (c *Controller) ObserveDNS(qname string, addrs []netip.Addr, ttl time.Durat
 		return false
 	}
 	p.Observe(qname, addrs, ttl)
+	c.syncObservability()
 	return true
 }
 

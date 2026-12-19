@@ -26,10 +26,42 @@ jobs:
           fi
       - name: vet
         run: go vet ./...
-      - name: test
-        run: go test -race ./...
+      - name: coverage gate
+        run: bash scripts/coverage-gate.sh
+      - name: race
+        run: go test -race ./... -count=1
       - name: smoke
         run: go run ./cmd/cakectl version
+
+  e2e-netns:
+    name: e2e netns/TUN (explicit blocked/skipped report)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: true
+      - name: e2e-netns
+        run: |
+          set +e
+          sudo env "PATH=$PATH" bash scripts/e2e-netns.sh
+          rc=$?
+          set -e
+          echo "e2e-netns exit code: $rc"
+          if [ "$rc" -eq 1 ]; then
+            echo "e2e-netns: assertion failure" >&2
+            exit 1
+          fi
+          if [ "$rc" -eq 2 ]; then
+            echo "::notice title=e2e-netns blocked or skipped::上游数据面能力或环境不满足；结构化报告已归档，不伪造 G1 全绿"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-netns-report
+          path: out/e2e-*.json
+          if-no-files-found: warn
 
   cross-build:
     name: build ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -65,6 +97,6 @@ jobs:
           go-version: "1.23.x"
           cache: true
       - name: test
-        run: go test ./...
+        run: go test ./... -count=1
       - name: smoke
         run: pwsh -File scripts/windows-smoke.ps1
