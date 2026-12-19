@@ -2,12 +2,15 @@
 //
 // 子命令、退出码与参数名以 docs/DESIGN.md §10.4 为准。默认连接平台本地端点
 // （Linux Unix socket / Windows named pipe）；TCP 开发模式通过 --server 与
-// --token 访问，Bearer token 只用于显式远程/本地 TCP 端点。
+// --token 访问；远程 HTTPS mTLS 通过 --server https:// 配合 --ca/
+// --client-cert/--client-key（可选 --token）访问。
 package main
 
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -74,12 +77,16 @@ func runWithIO(args []string, out, errOut io.Writer) int {
 }
 
 type globalOpts struct {
-	socket string
-	server string
-	token  string
+	socket     string
+	server     string
+	token      string
+	ca         string
+	clientCert string
+	clientKey  string
 }
 
-// extractGlobals 允许 --socket/--server/--token 出现在子命令前后任意位置。
+// extractGlobals 允许 --socket/--server/--token/--ca/--client-cert/--client-key
+// 出现在子命令前后任意位置。
 func extractGlobals(args []string) (globalOpts, []string, error) {
 	var g globalOpts
 	rest := make([]string, 0, len(args))
@@ -90,7 +97,7 @@ func extractGlobals(args []string) (globalOpts, []string, error) {
 			name, val, hasEq = k, v, true
 		}
 		switch name {
-		case "--socket", "--server", "--token":
+		case "--socket", "--server", "--token", "--ca", "--client-cert", "--client-key":
 			if !hasEq {
 				if i+1 >= len(args) {
 					return globalOpts{}, nil, fmt.Errorf("flag %s requires a value", name)
@@ -105,6 +112,12 @@ func extractGlobals(args []string) (globalOpts, []string, error) {
 				g.server = val
 			case "--token":
 				g.token = val
+			case "--ca":
+				g.ca = val
+			case "--client-cert":
+				g.clientCert = val
+			case "--client-key":
+				g.clientKey = val
 			}
 		default:
 			rest = append(rest, a)
@@ -120,6 +133,7 @@ type apiClient struct {
 }
 
 func newAPIClient(g globalOpts) (*apiClient, error) {
+	hasTLSFlags := strings.TrimSpace(g.ca) != "" || strings.TrimSpace(g.clientCert) != "" || strings.TrimSpace(g.clientKey) != ""
 	if strings.TrimSpace(g.server) != "" {
 		u, err := url.Parse(strings.TrimSpace(g.server))
 		if err != nil || u.Scheme == "" || u.Host == "" {
@@ -128,11 +142,26 @@ func newAPIClient(g globalOpts) (*apiClient, error) {
 		if u.Scheme != "http" && u.Scheme != "https" {
 			return nil, fmt.Errorf("--server must use http or https, got %q", u.Scheme)
 		}
+		client := &http.Client{Timeout: 30 * time.Second}
+		if u.Scheme == "https" {
+			tlsCfg, err := clientTLSConfig(g)
+			if err != nil {
+				return nil, err
+			}
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.TLSClientConfig = tlsCfg
+			client.Transport = transport
+		} else if hasTLSFlags {
+			return nil, errors.New("--ca/--client-cert/--client-key require --server https://...")
+		}
 		return &apiClient{
 			baseURL: strings.TrimRight(u.String(), "/"),
 			token:   g.token,
-			http:    &http.Client{Timeout: 30 * time.Second},
+			http:    client,
 		}, nil
+	}
+	if hasTLSFlags {
+		return nil, errors.New("--ca/--client-cert/--client-key require --server https://...")
 	}
 	socket := strings.TrimSpace(g.socket)
 	if socket == "" {
@@ -150,6 +179,36 @@ func newAPIClient(g globalOpts) (*apiClient, error) {
 		baseURL: "http://cake-control.local",
 		http:    &http.Client{Transport: transport, Timeout: 60 * time.Second},
 	}, nil
+}
+
+// clientTLSConfig 构造 mTLS 客户端配置：--ca 指定私有 CA（省略用系统根），
+// --client-cert/--client-key 必须成对提供。最低 TLS 1.2，不提供跳过校验开关。
+func clientTLSConfig(g globalOpts) (*tls.Config, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caPath := strings.TrimSpace(g.ca); caPath != "" {
+		caPEM, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("read --ca: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("--ca %q contains no PEM certificates", caPath)
+		}
+		cfg.RootCAs = pool
+	}
+	certPath := strings.TrimSpace(g.clientCert)
+	keyPath := strings.TrimSpace(g.clientKey)
+	if (certPath == "") != (keyPath == "") {
+		return nil, errors.New("--client-cert and --client-key must be provided together")
+	}
+	if certPath != "" {
+		pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load --client-cert/--client-key: %w", err)
+		}
+		cfg.Certificates = []tls.Certificate{pair}
+	}
+	return cfg, nil
 }
 
 func (c *apiClient) do(method, path string, body []byte) (int, []byte, error) {
@@ -749,7 +808,7 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `cakectl 控制 cake-control。
 
 用法：
-  cakectl [--socket PATH | --server URL --token TOKEN] <command>
+  cakectl [--socket PATH | --server URL [--token TOKEN] [--ca CA.pem --client-cert CERT.pem --client-key KEY.pem]] <command>
   cakectl policy validate -f home.json
   cakectl policy apply -f home.json [--activate]
   cakectl policy get <id> [--json]
@@ -769,7 +828,9 @@ func usage(w io.Writer) {
   cakectl version
 
 传输：默认连接平台本地端点（Linux Unix socket / Windows named pipe）；
---server http://127.0.0.1:8080 使用显式 TCP 开发模式并需 --token Bearer 认证。
+--server http://127.0.0.1:8080 使用显式 loopback TCP 开发模式并需 --token Bearer 认证；
+--server https://HOST:8443 使用远程 mTLS，需 --ca 与 --client-cert/--client-key
+（服务端同时配置 auth_token 时还需 --token）。
 
 退出码：0 成功；1 校验/应用失败；2 用法错误；3 数据面不可用；4 需要重启。
 `)

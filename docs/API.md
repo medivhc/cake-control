@@ -1,11 +1,12 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
 `501 server.not_implemented`。W-15 新增 `/metrics`、`/v1/metrics` 与
 `/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”；W-16 补齐
 `/v1/readyz` 联合健康检查，详见“健康检查（W-16）”；W-17 接入保留清理、
-备份校验端点与 `last_good.json` 只读降级，详见“数据生命周期（W-17）”。
+备份校验端点与 `last_good.json` 只读降级，详见“数据生命周期（W-17）”；
+W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”。
 
 ## 基础端点
 
@@ -189,25 +190,26 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
     `go-winio`，实现位于 `internal/pipe` + `internal/server`。
   - `PeerAllowed(nil)` 与非本地连接（TCP）恒为 `false`；handler 在 HTTP
     单测中仍可直接 `ServeHTTP`，认证在 listener/transport 层完成。
-- **显式 TCP 开发模式**：`listen` 必须是 loopback（`127.0.0.1`/`localhost`/
-  loopback IP 字面量）才通过配置校验，且 `auth_token` 必填。`server.Listen`
-  用 `RequireBearer` 包装 handler：缺失/错误 token 返回 `401`；token 为空
-  时无条件拒绝。远程访问仍需显式启用 + mTLS（本轮未实现 mTLS，配置会拒绝
-  非 loopback 地址）。
+- **显式 TCP 开发模式**：未配置 TLS 时，`listen` 必须是 loopback
+  （`127.0.0.1`/`localhost`/loopback IP 字面量）才通过配置校验，且
+  `auth_token` 必填。`server.Listen` 用 `RequireBearer` 包装 handler：
+  缺失/错误 token 返回 `401`；token 为空时无条件拒绝。非 loopback 地址在
+  未启用 mTLS 时仍被配置校验拒绝（见 W-18）。
 - **运行时配置**：`Config.Load` 按扩展名 `.yaml/.yml` 解析 YAML，其余按
   JSON 解析；字段名保持 snake_case。`cake-control -config` 指定文件，
   未指定且平台默认配置存在时加载默认路径。`--db/--listen/--socket/--dataplane`
   可覆盖对应字段。`tick_ms`/`apply_timeout_ms` 传入控制器后台循环与 apply
   超时；`require_dataplane`（默认 `true`）控制 `/v1/readyz` 是否要求至少一个
   数据面在线；`retention` 传入控制器保留清理任务（启动立即执行一次，之后每小时
-  分批清理，字段 0 使用默认 180/30/7/90 天），变更需重启。
+  分批清理，字段 0 使用默认 180/30/7/90 天）；`auth_token` 与全部 `tls_*`
+  字段变更在热重载时显式 require restart。
 - **信号/服务生命周期**：
   - Linux：`SIGTERM/SIGINT` 优雅关闭（先停 HTTP server，再停后台循环、
     关闭数据面/DB）；`SIGHUP` 调用配置重载；`NOTIFY_SOCKET` 存在时在
     listener 就绪后发送 `READY=1`，重载发送 `RELOADING=1`/`READY=1`，
     关闭发送 `STOPPING=1`。`SIGHUP` 仅热更新 `log_level`；DB/端点/数据面/
-    tick/retention/require_dataplane 变更显式返回 "require restart"，不伪造
-    重载成功。
+    tick/retention/require_dataplane/auth_token/tls_* 变更显式返回
+    "require restart"，不伪造重载成功。
   - Windows：`svc.IsWindowsService()` 为真时通过 `svc.Run("cake-control", ...)`
     运行并响应 Stop/Shutdown；交互式控制台运行响应 `os.Interrupt`。
   - Android：`mobile.Start(dbPath)`/`mobile.Stop()` 提供嵌入式控制器
@@ -225,6 +227,27 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 - **明确未实现**：`cakectl events --follow`（server 无 SSE 端点）返回明确
   错误并退出 1；`cakectl db migrate`（迁移在 daemon 启动时自动执行，无在线
   迁移端点）返回明确错误并退出 1。
+
+## 远程 mTLS（W-18）
+
+- **服务端配置**：`listen` 非空且配置 `tls_cert_file`、`tls_key_file`、
+  `tls_client_ca_file`、`tls_allowed_clients`（至少一个非空条目）时启用
+  mTLS。四类 TLS 字段必须成组出现且与 `listen` 配套；非 loopback 监听必须
+  启用 mTLS。mTLS 模式下 `auth_token` 可省略；若配置则作为额外因子继续要求
+  `Authorization: Bearer ...`。
+- **TLS/ACL 语义**：`server.Listen` 使用最低 TLS 1.2，客户端证书强制
+  `RequireAndVerifyClientCert`（由 `tls_client_ca_file` 验证链）；握手后
+  客户端证书 Subject.CommonName 或任一 DNS SAN 必须精确命中
+  `tls_allowed_clients`，否则握手失败。TLS 文件缺失/不可解析、CA 无有效
+  PEM、ACL 为空均使监听启动失败，不降级为明文/免认证。
+- **CLI**：`cakectl` 全局参数新增 `--ca PATH`（私有根 CA，省略时用系统根）、
+  `--client-cert PATH` 与 `--client-key PATH`（必须成对）。三者仅允许用于
+  `--server https://...`；用于 `http://` 或本地 `--socket` 返回用法错误（退出 2）。
+  客户端不提供跳过服务端证书/主机名校验的开关。示例：
+  `cakectl --server https://host:8443 --ca ca.pem --client-cert admin.crt --client-key admin.key state`。
+- **轮换/边界**：证书/ACL/`auth_token` 变更需重启（SIGHUP 拒绝）。在线
+  证书热轮换、CRL/OCSP、按路径/动作 RBAC 与多租户未实现；ACL 身份为该连接
+  的全局管理客户端身份。
 
 ## 数据生命周期（W-17）
 
@@ -267,7 +290,9 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 | `version` / `help` | 本地输出 |
 
 全局参数（可放在子命令前后）：`--socket PATH` 覆盖本地端点；`--server URL
---token TOKEN` 使用显式 TCP 开发模式并发送 `Authorization: Bearer TOKEN`。
+--token TOKEN` 使用显式 TCP 开发模式并发送 `Authorization: Bearer TOKEN`；
+`--ca PATH`、`--client-cert PATH`、`--client-key PATH` 仅用于
+`--server https://...` 的 mTLS（见“远程 mTLS（W-18）”）。
 默认本地连接不带 Bearer（权限即认证）。HTTP 失败映射：`503` 或连接失败
 退出 3；`400/409/422` 且含 `requires_restart` 或响应 `requires_restart=true`
 退出 4；其余非 2xx 与校验失败退出 1；用法错误退出 2。

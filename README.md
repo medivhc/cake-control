@@ -3,20 +3,20 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-17 数据生命周期与 fail-static 恢复**。在 W-16 联合健康检查
-基础上，落地 retention 定期清理（启动即清理、每小时分批删除、默认
-audit 180d/events 30d/samples 7d/telemetry 90d，配置 `retention` 生效）与
-每 7 天 `PRAGMA incremental_vacuum`；备份 `VACUUM INTO` 增加校验+fsync+原子
-rename，`POST /v1/db/backup` 返回 schema/大小/SHA-256，新增
-`POST /v1/db/verify` 与 `cakectl db verify --file PATH`；每次 apply 成功后
-原子写 `last_good.json`，SQLite 损坏/不可打开时进入 `degraded_readonly`：
-加载快照展示只读状态、写 API 返回 `503 server.degraded_readonly`、readyz
-报错。总覆盖率 76.06%（门槛 75%）。真实平台 FlowOwner、DNS 代理、
-`wintun`/Android `FromFD`、Windows pipe deadline、mTLS 仍未实现；
+当前状态：**W-18 远程 mTLS 与控制面传输加固**。在 W-17 数据生命周期与
+fail-static 基础上，新增远程 TCP mTLS：配置 `tls_cert_file`/`tls_key_file`/
+`tls_client_ca_file` + `tls_allowed_clients` ACL 后，`server.Listen` 强制
+客户端证书链校验（最低 TLS 1.2）并按证书 CommonName/DNS SAN 精确白名单
+鉴权（可叠加 `auth_token` Bearer）；非 loopback 监听必须启用 mTLS；
+`cakectl` 支持 `--server https://... --ca ... --client-cert ... --client-key ...`；
+`auth_token`/TLS 配置变更在热重载时显式要求重启。总覆盖率 76.10%
+（门槛 75%）。真实平台 FlowOwner、DNS 代理、`wintun`/Android `FromFD`、
+Windows pipe deadline 仍未实现；证书热轮换/CRL/OCSP 与按路径 RBAC 未实现；
 `fwdstack` 包转发未组装、`tun-cake` control socket 协议不兼容，G1 真实流量
 e2e 继续诚实标记 blocked（不伪造全绿）。设计基线见
 [docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
 [docs/PLATFORMS.md](docs/PLATFORMS.md)、
+[W-18 验收记录](docs/acceptance/w18-mtls.md)、
 [W-17 验收记录](docs/acceptance/w17-lifecycle.md)、
 [W-16 验收记录](docs/acceptance/w16-readyz.md) 与
 [W-15 验收记录](docs/acceptance/w15-e2e.md)。
@@ -74,6 +74,11 @@ curl --unix-socket /tmp/cake-control/control.sock http://localhost/metrics
 
 # 显式 TCP 开发模式（配置 listen: 127.0.0.1:8080 + auth_token）
 go run ./cmd/cakectl --server http://127.0.0.1:8080 --token "$TOKEN" state
+
+# 远程 mTLS（服务端配置 listen + tls_cert_file/tls_key_file/
+# tls_client_ca_file/tls_allowed_clients；客户端证书须被 CA 信任且身份在 ACL 中）
+go run ./cmd/cakectl --server https://control.example:8443 \
+  --ca ca.pem --client-cert admin.crt --client-key admin.key state
 go run ./cmd/cakectl version
 ```
 
@@ -108,6 +113,7 @@ go run ./cmd/cakectl version
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
 - [HTTP API 与 CLI](docs/API.md)
+- [W-18 远程 mTLS 验收记录](docs/acceptance/w18-mtls.md)
 - [W-17 数据生命周期/fail-static 验收记录](docs/acceptance/w17-lifecycle.md)
 - [W-16 readyz/覆盖率验收记录](docs/acceptance/w16-readyz.md)
 - [W-15 e2e/可观测性验收记录](docs/acceptance/w15-e2e.md)

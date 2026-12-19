@@ -168,4 +168,19 @@ func TestCheckReloadableRejectsRequireDataPlaneChange(t *testing.T) {
 	if err := checkReloadable(cur, next); err == nil || !strings.Contains(err.Error(), "retention") {
 		t.Fatalf("retention change err = %v", err)
 	}
+	next = cur
+	next.AuthToken = "rotated"
+	if err := checkReloadable(cur, next); err == nil || !strings.Contains(err.Error(), "auth_token") {
+		t.Fatalf("auth_token change err = %v", err)
+	}
+	next = cur
+	next.TLSCertFile = "/etc/cake/server.crt"
+	if err := checkReloadable(cur, next); err == nil || !strings.Contains(err.Error(), "tls") {
+		t.Fatalf("tls change err = %v", err)
+	}
+	next = cur
+	next.TLSAllowedClients = []string{"ops"}
+	if err := checkReloadable(cur, next); err == nil || !strings.Contains(err.Error(), "tls") {
+		t.Fatalf("tls acl change err = %v", err)
+	}
 }

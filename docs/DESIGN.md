@@ -12,7 +12,7 @@
 >   `cobalt_should_drop()`；
 > - RFC 8289（CoDel）、RFC 8290（FQ-CoDel）与 CoDel 原论文。
 >
-> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-17 实现以本文的接口、不变量
+> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-18 实现以本文的接口、不变量
 > 与验收口径为准。若实现时发现与 tun-cake / fwdstack 的真实语义冲突，以源码
 > 语义为准，并在进度中提出修订，不得静默改变契约。
 
@@ -1856,10 +1856,15 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
 ### 10.1 传输、版本与认证
 
 - **传输**：HTTP/1.1 + JSON；Linux/Windows 用本地 socket/pipe（无 TCP）；
-  可选 `--listen 127.0.0.1:8080` 用于开发；远程访问需显式开启 + mTLS。
+  可选 `--listen 127.0.0.1:8080` 用于开发；远程/非 loopback 访问必须显式
+  开启 mTLS（W-18）。
 - **版本**：URL `/v1/...`；响应含 `apiVersion`；不兼容变更开 `/v2`。
-- **认证**：本地 socket 权限即认证；TCP 模式用 Bearer token 或 mTLS；
-  不做 cookie/session。
+- **认证**：本地 socket 权限即认证；loopback TCP 开发模式用 `auth_token`
+  Bearer；mTLS 模式要求由 `tls_client_ca_file` 验证的客户端证书（最低
+  TLS 1.2），并要求证书 Subject.CommonName 或任一 DNS SAN 精确命中
+  `tls_allowed_clients` ACL；若同时配置 `auth_token` 则 Bearer 为额外因子。
+  不做 cookie/session。TLS 证书/私钥/CA/ACL 与 `auth_token` 变更均需重启
+  （SIGHUP 显式返回 require restart），不支持跳过证书校验的开关。
 - **限额**：请求体 ≤1MiB；规则 ≤10k；超时：读 5s、apply 5s、list 2s。
 - **幂等**：写请求支持 `Idempotency-Key`；并发写用 `If-Match:
   "<generation>"`（等价于 `expected_generation`）。
@@ -1993,7 +1998,10 @@ cakectl db migrate
 - 不记录包 payload、域名以外的用户数据；日志脱敏。
 - 策略文档大小/规则数/域名数有硬上限；domain 不使用正则。
 - SQLite 不做应用层加密（MVP）；依赖磁盘加密；备份文件 0600。
-- 远程 API 必须 mTLS + ACL；拒绝无认证写。
+- 远程 API 必须 mTLS + ACL；拒绝无认证写。W-18 已落地控制面/CLI 侧：
+  `server.Listen` 在 TLS 模式下强制 `RequireAndVerifyClientCert` +
+  `VerifyConnection` 白名单校验；`cakectl` 仅通过 `--ca`/`--client-cert`/
+  `--client-key` 建立 HTTPS，不提供跳过校验开关。
 - 审计记录 actor/request_id/前后 hash；可选哈希链。
 
 ---
@@ -2116,6 +2124,15 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > 原子写入与 `degraded_readonly` 降级启动已完成并有确定性单测覆盖；数据面
 > 真实流量与平台运行期边界仍与 W-14/W-15/W-16 相同（G1 blocked）。
 > 详见 [W-17 验收记录](acceptance/w17-lifecycle.md)。
+>
+> **W-18 远程 mTLS 与传输加固（2026-12-19）**：配置 `tls_cert_file`/
+> `tls_key_file`/`tls_client_ca_file`/`tls_allowed_clients` 启用远程 mTLS；
+> `server.Listen` 强制客户端证书链 + ACL（CN 或 DNS SAN 精确匹配，可选
+> Bearer 叠加）；`cakectl` 支持 `--ca`/`--client-cert`/`--client-key`；
+> `auth_token`/TLS 字段热重载显式 require restart。已有确定性测试覆盖
+> 允许/拒绝客户端、错误 CA、无证书、ACL 拒绝、组合 Bearer 与 CLI HTTPS；
+> 未实现在线证书热轮换/CRL/OCSP 与按路径 RBAC。G1 真实流量仍 blocked。
+> 详见 [W-18 验收记录](acceptance/w18-mtls.md)。
 
 ### 12.1 测试金字塔
 
@@ -2395,6 +2412,7 @@ W-02 验收自检：
 | W-15 | e2e、故障注入、性能、CI | §10, §11, §12 | G1 场景全绿；指标门槛 |
 | W-16 | readyz 联合健康、覆盖率加固、诚实 G1 边界 | §10, §11.2, §12 | 联合检查失败分支确定性验证；门槛收紧不伪报 G1 |
 | W-17 | 保留清理、备份校验、last_good fail-static | §2.4, §5.2, §11.4 | 清理/备份/降级只读确定性验证；不伪造 G1 |
+| W-18 | 远程 mTLS、客户端证书 ACL、CLI HTTPS、重载保护 | §10.1, §10.5, §12 | 证书链/ACL/Bearer 组合与拒绝分支确定性验证；不伪造 G1 |
 
 ---
 

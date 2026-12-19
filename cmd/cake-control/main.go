@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -202,7 +203,7 @@ func (d *daemon) serve(ctx context.Context) error {
 	}
 	platform.NotifyReady()
 	slog.Info("control plane listening", "network", ln.Addr().Network(), "addr", ln.Addr().String(),
-		"tcp", strings.TrimSpace(cfg.Listen) != "", "platform", platform.Detect().OS)
+		"tcp", strings.TrimSpace(cfg.Listen) != "", "tls", cfg.TLSConfigured(), "platform", platform.Detect().OS)
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -265,6 +266,14 @@ func checkReloadable(cur, next config.Config) error {
 	if cur.DBPath != next.DBPath || cur.Socket != next.Socket ||
 		cur.Listen != next.Listen || cur.DataplaneSocket != next.DataplaneSocket {
 		return errors.New("cake-control: db_path/socket/listen/dataplane_socket changes require restart")
+	}
+	if cur.AuthToken != next.AuthToken {
+		return errors.New("cake-control: auth_token changes require restart")
+	}
+	if cur.TLSCertFile != next.TLSCertFile || cur.TLSKeyFile != next.TLSKeyFile ||
+		cur.TLSClientCAFile != next.TLSClientCAFile ||
+		!slices.Equal(cur.TLSAllowedClients, next.TLSAllowedClients) {
+		return errors.New("cake-control: tls changes require restart")
 	}
 	if cur.TickMS != next.TickMS || cur.ApplyTimeoutMS != next.ApplyTimeoutMS {
 		return errors.New("cake-control: tick_ms/apply_timeout_ms changes require restart")
