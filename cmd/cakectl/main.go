@@ -215,12 +215,15 @@ func clientTLSConfig(g globalOpts) (*tls.Config, error) {
 
 // stream 发起长连接请求（SSE）：禁用整体 client timeout，保留与普通请求相同
 // 的传输/TLS/mTLS/本地 socket 配置；调用方负责关闭响应体。
-func (c *apiClient) stream(ctx context.Context, path string) (*http.Response, error) {
+func (c *apiClient) stream(ctx context.Context, path string, headers map[string]string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
@@ -562,17 +565,31 @@ func cmdEvents(args []string, cl *apiClient, out, errOut io.Writer) int {
 	fs := newFlagSet("events", errOut)
 	follow := fs.Bool("follow", false, "follow events (SSE)")
 	limit := fs.Int("limit", 0, "max events")
+	lastEventID := fs.String("last-event-id", "", "resume SSE after persisted event ID")
 	if fs.Parse(args) != nil || fs.NArg() != 0 {
-		usageLine(errOut, "events [--limit N] [--follow]")
+		usageLine(errOut, "events [--limit N] [--follow [--last-event-id ID]]")
 		return exitUsage
 	}
 	path := "/v1/events"
 	if *follow {
+		var headers map[string]string
+		if raw := strings.TrimSpace(*lastEventID); raw != "" {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id < 0 {
+				fmt.Fprintf(errOut, "cakectl: --last-event-id must be a non-negative integer, got %q\n", raw)
+				return exitUsage
+			}
+			headers = map[string]string{"Last-Event-ID": strconv.FormatInt(id, 10)}
+		}
 		q := url.Values{"stream": {"1"}}
 		if *limit > 0 {
 			q.Set("limit", strconv.Itoa(*limit))
 		}
-		return followEvents(cl, path+"?"+q.Encode(), out, errOut)
+		return followEvents(cl, path+"?"+q.Encode(), headers, out, errOut)
+	}
+	if strings.TrimSpace(*lastEventID) != "" {
+		fmt.Fprintln(errOut, "cakectl: --last-event-id requires --follow")
+		return exitUsage
 	}
 	if *limit > 0 {
 		path += "?" + url.Values{"limit": {fmt.Sprint(*limit)}}.Encode()
@@ -583,8 +600,8 @@ func cmdEvents(args []string, cl *apiClient, out, errOut io.Writer) int {
 // followEvents 消费 SSE 流，把每个事件的 data JSON 作为一行输出（NDJSON）。
 // 连接被服务端正常关闭返回 0；非 2xx 按通用错误映射退出；流解析/传输错误
 // 返回数据面/服务不可用（3）。
-func followEvents(cl *apiClient, path string, out, errOut io.Writer) int {
-	resp, err := cl.stream(context.Background(), path)
+func followEvents(cl *apiClient, path string, headers map[string]string, out, errOut io.Writer) int {
+	resp, err := cl.stream(context.Background(), path, headers)
 	if err != nil {
 		fmt.Fprintf(errOut, "cakectl: %v\n", err)
 		return exitDataPlaneDown
@@ -910,7 +927,7 @@ func usage(w io.Writer) {
   cakectl autorate status [--link wan0]
   cakectl autorate set --link wan0 --mode hybrid
   cakectl stats [--window 5m]
-  cakectl events [--limit N] [--follow]
+  cakectl events [--limit N] [--follow [--last-event-id ID]]
   cakectl audit [--since 1h] [--limit N]
   cakectl doctor
   cakectl db backup --to /var/backups/cake-control.db

@@ -46,3 +46,12 @@ type Store interface {
 
 	Backup(ctx context.Context, dst string) error
 }
+
+// EventResumer 是可选接口（W-22）：按持久化事件 id 游标续传。
+// ListEventsAfter 返回 id 大于 afterID 的持久化事件，按 id 升序排列，
+// 至多 limit 条（limit <= 0 默认 100，> 1000 截断为 1000）。
+// 不加入 Store 接口以保持既有 Store 替身兼容；未实现该接口的 Store 由
+// server 回退到 ListEvents 并过滤。
+type EventResumer interface {
+	ListEventsAfter(ctx context.Context, afterID int64, limit int) ([]Event, error)
+}

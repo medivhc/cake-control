@@ -619,18 +619,50 @@ func appendAuditTx(ctx context.Context, tx dbtx, e AuditEntry) error {
 	return nil
 }
 
-// ListEvents 返回最近事件，按 id 倒序。
-func (s *SQLite) ListEvents(ctx context.Context, limit int) ([]Event, error) {
+func normalizeEventLimit(limit int) int {
 	if limit <= 0 {
-		limit = 100
+		return 100
 	}
 	if limit > 1000 {
-		limit = 1000
+		return 1000
 	}
+	return limit
+}
+
+// ListEvents 返回最近事件，按 id 倒序。
+func (s *SQLite) ListEvents(ctx context.Context, limit int) ([]Event, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, ts_ms, severity, code, message,
-		COALESCE(link_id, ''), detail_json FROM events ORDER BY id DESC LIMIT ?`, limit)
+		COALESCE(link_id, ''), detail_json FROM events ORDER BY id DESC LIMIT ?`,
+		normalizeEventLimit(limit))
 	if err != nil {
 		return nil, fmt.Errorf("store: list events: %w", err)
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var (
+			e  Event
+			ts int64
+		)
+		if err := rows.Scan(&e.ID, &ts, &e.Severity, &e.Code, &e.Message, &e.LinkID, &e.DetailJSON); err != nil {
+			return nil, err
+		}
+		e.At = fromMS(ts)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ListEventsAfter 返回 id 大于 afterID 的持久化事件，按 id 升序，最多 limit 条。
+func (s *SQLite) ListEventsAfter(ctx context.Context, afterID int64, limit int) ([]Event, error) {
+	if afterID < 0 {
+		afterID = 0
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, ts_ms, severity, code, message,
+		COALESCE(link_id, ''), detail_json FROM events WHERE id > ? ORDER BY id ASC LIMIT ?`,
+		afterID, normalizeEventLimit(limit))
+	if err != nil {
+		return nil, fmt.Errorf("store: list events after %d: %w", afterID, err)
 	}
 	defer rows.Close()
 	var out []Event
