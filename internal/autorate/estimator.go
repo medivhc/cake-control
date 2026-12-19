@@ -19,7 +19,8 @@ func PeakCeiling(maxBps, peakBps uint64) uint64 {
 	if peakBps == 0 {
 		return maxBps
 	}
-	ceiling := peakBps / 16 * 15
+	// floor(peak * 15 / 16)，拆成商和余数避免乘法溢出。
+	ceiling := peakBps/16*15 + (peakBps%16)*15/16
 	if ceiling == 0 {
 		ceiling = peakBps
 	}

@@ -23,6 +23,10 @@ func normalizeDocument(doc Document) Document {
 	}
 	out.Defaults.Class = strings.ToLower(out.Defaults.Class)
 
+	respectPeak := d.RespectPeak
+	if doc.Autorate != nil && doc.Autorate.RespectPeak != nil {
+		respectPeak = *doc.Autorate.RespectPeak
+	}
 	out.Links = make([]LinkPolicy, len(doc.Links))
 	for i, l := range doc.Links {
 		n := l
@@ -43,6 +47,12 @@ func normalizeDocument(doc Document) Document {
 		}
 		if n.Rate.IntervalMS == 0 {
 			n.Rate.IntervalMS = d.IntervalMS
+		}
+		if !n.Rate.PeakHold {
+			// RatePolicy.respect_peak 是 bool（omitempty），无法区分省略与
+			// 显式 false；W-12 起按 DESIGN §7.5 默认 true，策略级
+			// autorate.respect_peak=false 可用于全局关闭。
+			n.Rate.PeakHold = respectPeak
 		}
 		if n.Shaper.TinMode == "" {
 			n.Shaper.TinMode = "besteffort"

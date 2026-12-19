@@ -35,14 +35,41 @@ generation，并返回 warning，不伪造 `applied`。
 
 | Method | Path | 行为 |
 |---|---|---|
-| GET | `/v1/autorate` | 返回持久化的 autorate 状态（W-12 控制器落地前为空） |
-| POST | `/v1/autorate/{link}` | W-12 控制器未接线时返回 `409 autorate.not_implemented`，不返回 501 |
+| GET | `/v1/autorate` | 返回持久化的 autorate 状态；每项及顶层明确标注 `rtt_source=sojourn` |
+| POST | `/v1/autorate/{link}` | `{"mode":"off\|cake-ingress\|codel\|hybrid"}` 切换模式并持久化；未接线时返回 `409 autorate.not_implemented`，不返回 501 |
 | GET | `/v1/stats` | telemetry 最近快照；`available=false` 表示尚无样本 |
 | GET | `/v1/events` | 最近事件，`?limit=` 默认 100、上限 1000 |
 | GET | `/v1/audit` | 审计链，支持 `actor/action/object_type/object_id/since/until/limit` |
 | POST | `/v1/db/backup` | `{"path":...}` 或使用 `db_path.backup-<unix>`；SQLite 在线备份 |
 | POST | `/v1/dataplanes/{name}/reconnect` | `hello/describe` 重新协商并返回 capabilities |
 | POST | `/v1/dataplanes/{name}/restart` | 控制面不自动重启数据面；返回 `409 dataplane.restart_requires_operator` |
+
+## autorate（W-12）
+
+- 默认策略 `autorate=off`；只有显式开启或 POST 切换模式后控制器才修改速率。
+- `POST /v1/autorate/{link}` 请求体 `{"mode":"off|cake-ingress|codel|hybrid"}`：
+  - `200` 返回 `{"apiVersion","link","mode","rtt_source":"sojourn"}`，写入
+    `autorate_state` 并追加 `autorate.mode` 事件；
+  - 未知 mode `400 autorate.invalid_mode`；策略中无该链路
+    `404 autorate.unknown_link`；控制器未接线 `409 autorate.not_implemented`。
+- 模式语义：
+  - `off`：不做任何速率修改；
+  - `cake-ingress`：使用 CAKE ingress 峰值估计做容量上界/增加探测；
+  - `codel`：使用延迟/丢包 CoDel 式降速与驻留；
+  - `hybrid`：codel 状态机 + CAKE 峰值上界与 fallback。
+- `GET /v1/autorate` 返回持久化链路状态（`link_id/mode/state/rate_bps/
+  min_bps/max_bps/peak_bps/base_delay_ns/peak_delay_ns/target_ns/
+  interval_ns/last_change/updated_at`）。
+- **RTT 边界**：`base_delay/peak_delay/avg_delay` 来自 tun-cake 的
+  enqueue→dequeue sojourn 代理，不是端到端 TCP RTT；当前无 `e2e-rtt`
+  能力时，所有响应的 `rtt_source` 固定为 `sojourn`。若输入携带
+  `E2EBase/E2EPeak`，控制律会融合 e2e queue，并在状态/RTT 源标注 `e2e`。
+- 安全：速率钳制到 `[min_bps, max_bps]` 与 `respect_peak` 的
+  `peak*15/16`；`autorate=off` 时不改速率；连续 5 次数据面 apply 失败
+  自动关闭该链路 autorate（`disabled=true`），持久化 `state=fallback`
+  并写 `autorate.apply_failed`/`autorate.disabled` 事件，之后等待人工处理。
+- 缺少 `autorate-ingress` 能力或数据面不是 tun-cake 时返回明确的
+  `ErrUnsupported` 与 `autorate.unsupported` 事件，不做假成功、不改速率。
 
 ## 数据面控制协议（tun-cake）
 
