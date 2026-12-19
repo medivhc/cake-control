@@ -12,7 +12,7 @@
 >   `cobalt_should_drop()`；
 > - RFC 8289（CoDel）、RFC 8290（FQ-CoDel）与 CoDel 原论文。
 >
-> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-21 实现以本文的接口、不变量
+> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-22 实现以本文的接口、不变量
 > 与验收口径为准。若实现时发现与 tun-cake / fwdstack 的真实语义冲突，以源码
 > 语义为准，并在进度中提出修订，不得静默改变契约。
 
@@ -1912,7 +1912,7 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
 | POST | `/v1/autorate/{link}` | `{"mode":"off / cake-ingress / codel / hybrid"}` |
 | GET | `/v1/stats` | 聚合统计（可 `?window=1m`；非法/非正 duration 返回 `400 stats.invalid_window`） |
 | GET | `/metrics`、`/v1/metrics` | Prometheus 文本指标（`text/plain; version=0.0.4`；设计 §11.1） |
-| GET | `/v1/events` | 最近事件（`?limit=` 默认 100/上限 1000）；`?stream=1` 或 `Accept: text/event-stream` 为 SSE 实时流（W-19） |
+| GET | `/v1/events` | 最近事件（`?limit=` 默认 100/上限 1000）；`?stream=1` 或 `Accept: text/event-stream` 为 SSE 实时流（W-19）；`Last-Event-ID`/`?last_event_id=` 断点续传（W-22） |
 | GET | `/v1/audit` | 审计（分页/过滤） |
 | POST | `/v1/db/backup` | 备份（本机管理员） |
 | POST | `/v1/db/verify` | 只读校验已有备份（`422 backup.invalid`） |
@@ -1924,8 +1924,15 @@ SSE 事件流（W-19）：`GET /v1/events?stream=1` 先按时间正序回放最�
 （每条带 `id:` + `data:`），随后推送进程内事件总线实时事件（无持久化 `id`，
 代际写入 `DetailJSON`）；每 15s 发 `: keep-alive` 注释心跳，慢订阅者丢弃而
 不阻塞 apply；认证/传输与普通端点一致。`cakectl events --follow` 消费该流并
-逐行输出事件 JSON（NDJSON）。未持久化的总线事件不在重连后补发，也暂不支持
-`Last-Event-ID` 断点续传。
+逐行输出事件 JSON（NDJSON）。未持久化的总线事件不在重连后补发。
+
+SSE 断点续传（W-22）：`Last-Event-ID` 请求头（或 `?last_event_id=` 查询参数）
+提供非负 int64 游标；非法游标返回 `400 events.invalid_last_event_id`。带游标
+时只回放 `id > cursor` 的持久化事件（id 升序，最多 `limit` 条，默认 100/上限
+1000）后接续实时事件；无游标仍回放最近 `limit` 条。SQLite 通过可选
+`store.EventResumer.ListEventsAfter` 直接按游标查询，其他 Store 回退到
+`ListEvents` 过滤；实时总线事件无 `id`，不可续传/去重。`cakectl events
+--follow --last-event-id N` 发送续传请求头。
 
 ### 10.3 示例
 
@@ -1998,13 +2005,17 @@ cakectl link ls
 cakectl autorate status [--link wan0]
 cakectl autorate set --link wan0 --mode hybrid
 cakectl stats [--window 5m]
-cakectl events --follow
+cakectl events --follow [--last-event-id ID]
 cakectl audit --since 1h
 cakectl doctor
 cakectl db backup --to /var/backups/cake-control.db
 cakectl db verify --file /var/backups/cake-control.db
 cakectl db migrate
 ```
+
+`cakectl events --follow --last-event-id ID`（W-22）校验 ID 为非负整数并发送
+`Last-Event-ID` 请求头续传；`--last-event-id` 未搭配 `--follow` 或 ID 非法时
+返回用法错误（退出 2）。
 
 `cakectl db migrate`（W-21）调用 `POST /v1/db/migrate` 并输出服务端 JSON；
 服务端 `degraded_readonly` 或不可达映射为退出 3，其余迁移/校验失败退出 1，
@@ -2183,6 +2194,17 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > 到 `Migrate`。已覆盖空库/重复/并发迁移、checksum 篡改、就绪校验失败、
 > 只读降级/未接线/迁移失败错误与 CLI 退出码。仅支持前向迁移，不提供 down，
 > 不自动备份。详见 [W-21 验收记录](acceptance/w21-migrate.md)。
+>
+> **W-22 SSE `Last-Event-ID` 断点续传（2026-12-20）**：`Last-Event-ID` 请求头
+> 或 `?last_event_id=` 查询参数提供持久化事件游标，只回放 `id > cursor` 的
+> 事件（id 升序、受 limit 限制），非法游标返回 `400
+> events.invalid_last_event_id`；SQLite 通过可选 `EventResumer.ListEventsAfter`
+> 查询，其他 Store 回退 `ListEvents` 过滤；`cakectl events --follow
+> --last-event-id N` 发送续传头并校验参数。已覆盖游标过滤/顺序/limit、查询
+> 参数别名、游标超过最新事件后进入实时流、非法游标/坏查询、回退与查询错误、
+> controller handler 接线与 CLI 请求头/参数校验。实时总线事件仍无 id，不
+> 可跨重连续传/去重；超过 limit 的断点只回放最早 limit 条。详见
+> [W-22 验收记录](acceptance/w22-sse-resume.md)。
 
 ### 12.1 测试金字塔
 
@@ -2466,6 +2488,7 @@ W-02 验收自检：
 | W-19 | 事件 SSE 实时流、cakectl events --follow | §10.2, §10.4, §12 | 回放顺序/实时事件/心跳/拒绝分支与 CLI SSE 确定性验证；不伪造 G1 |
 | W-20 | TCP/mTLS 传输凭证 SIGHUP 原子热轮换 | §10.1, §10.5, §12 | token/TLS 证书/CA/ACL 轮换、失败保持旧凭证、结构性变更拒绝确定性验证；不伪造 G1 |
 | W-21 | 在线数据库迁移端点与 `cakectl db migrate` | §5.2, §10.2, §10.4, §12 | 前向迁移幂等/并发串行化/checksum 拒绝/就绪与错误映射确定性验证；不伪造 G1 |
+| W-22 | SSE `Last-Event-ID` 断点续传与 `cakectl events --last-event-id` | §10.2, §10.4, §12 | 游标过滤/顺序/limit、非法游标拒绝、回退/错误分支、实时接续与 CLI 确定性验证；不伪造 G1 |
 
 ---
 

@@ -3,19 +3,19 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-21 在线数据库迁移**。在 W-20 传输凭证热轮换基础上，补齐
-控制面数据库的显式在线迁移能力：新增 `POST /v1/db/migrate` 与
-`cakectl db migrate`，按需幂等执行嵌入的前向迁移，返回
-`schema_version/expected_schema_version/migrations/applied_migrations`；
-迁移后校验数据库就绪且可写，checksum 不符/迁移失败返回
-`500 db.migrate_failed`，`degraded_readonly` 返回 `503`，并发调用在进程内
-串行化；仍只支持前向迁移，不提供 down 迁移。总覆盖率
-76.44%（门槛 75%）。真实平台 FlowOwner、DNS 代理、`wintun`/Android
+当前状态：**W-22 SSE `Last-Event-ID` 断点续传**。在 W-19 事件 SSE 与 W-21
+在线迁移基础上，补齐持久化事件流的断点续传：SSE 端点支持标准
+`Last-Event-ID` 请求头或 `?last_event_id=` 查询参数，只回放游标之后
+（`id > cursor`）的持久化事件（按 id 升序、受 `limit` 限制），非法游标返回
+`400 events.invalid_last_event_id`；`cakectl events --follow --last-event-id N`
+发送续传请求头。未持久化的实时总线事件仍不带 id，不能跨重连续传/去重。
+总覆盖率 76.62%（门槛 75%）。真实平台 FlowOwner、DNS 代理、`wintun`/Android
 `FromFD`、Windows pipe deadline 仍未实现；CRL/OCSP、按路径 RBAC 未实现；
 `fwdstack` 包转发未组装、`tun-cake` control socket 协议不兼容，G1 真实流量
 e2e 继续诚实标记 blocked（不伪造全绿）。设计基线见
 [docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
 [docs/PLATFORMS.md](docs/PLATFORMS.md)、
+[W-22 验收记录](docs/acceptance/w22-sse-resume.md)、
 [W-21 验收记录](docs/acceptance/w21-migrate.md)、
 [W-20 验收记录](docs/acceptance/w20-reload.md)、
 [W-19 验收记录](docs/acceptance/w19-sse.md)、
@@ -70,6 +70,7 @@ go run ./cmd/cake-control -config config.yaml
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock state
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock stats --window 5m
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock events --follow
+go run ./cmd/cakectl --socket /tmp/cake-control/control.sock events --follow --last-event-id 42
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock doctor
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock policy apply -f home.json --activate
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock db migrate
@@ -120,6 +121,7 @@ Linux daemon 发送 `SIGHUP` 即可原子热轮换传输凭证（无需重启）
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
 - [HTTP API 与 CLI](docs/API.md)
+- [W-22 SSE Last-Event-ID 断点续传验收记录](docs/acceptance/w22-sse-resume.md)
 - [W-21 在线数据库迁移验收记录](docs/acceptance/w21-migrate.md)
 - [W-20 传输凭证热轮换验收记录](docs/acceptance/w20-reload.md)
 - [W-19 事件 SSE 实时流验收记录](docs/acceptance/w19-sse.md)

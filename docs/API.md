@@ -1,4 +1,4 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换 + W-21 在线数据库迁移）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换 + W-21 在线数据库迁移 + W-22 SSE 断点续传）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
@@ -6,7 +6,7 @@ W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再
 `/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”；W-16 补齐
 `/v1/readyz` 联合健康检查，详见“健康检查（W-16）”；W-17 接入保留清理、
 备份校验端点与 `last_good.json` 只读降级，详见“数据生命周期（W-17）”；
-W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”；W-20 支持 TCP/mTLS 传输凭证 SIGHUP 原子热轮换，详见“传输凭证热轮换（W-20）”；W-21 接入显式在线前向迁移端点与 `cakectl db migrate`，详见“在线数据库迁移（W-21）”。
+W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”；W-20 支持 TCP/mTLS 传输凭证 SIGHUP 原子热轮换，详见“传输凭证热轮换（W-20）”；W-21 接入显式在线前向迁移端点与 `cakectl db migrate`，详见“在线数据库迁移（W-21）”；W-22 补齐 SSE `Last-Event-ID` 断点续传，详见“事件 SSE 流（W-19）”与“SSE 断点续传（W-22）”。
 
 ## 基础端点
 
@@ -233,9 +233,11 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 
 ## 事件 SSE 流（W-19）
 
-- **端点**：`GET /v1/events?stream=1[&limit=N]`，或携带
+- **端点**：`GET /v1/events?stream=1[&limit=N][&last_event_id=ID]`，或携带
   `Accept: text/event-stream` 且未显式 `?stream=0`。`?stream=0/false` 始终返回
   原有 JSON 形状；认证/传输（本地 socket/pipe、Bearer、mTLS）与普通端点一致。
+  W-22 起支持标准 `Last-Event-ID` 请求头或 `?last_event_id=ID` 查询参数续传
+  （见“SSE 断点续传（W-22）”）。
 - **响应**：`200`，`Content-Type: text/event-stream`，
   `Cache-Control: no-cache`、`Connection: keep-alive`、
   `X-Accel-Buffering: no`；无 Store 时返回 `503 server.unavailable`，响应端不支持
@@ -250,10 +252,32 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 - **心跳/结束**：每 15s 发送 `: keep-alive` 注释；客户端断开、事件总线关闭或
   写入失败时结束。SSE 事件 `data` 使用与 `GET /v1/events` 相同的事件 JSON
   字段形状；同一长连接中途不保证跨重放/实时去重。
-- **CLI**：`cakectl events --follow [--limit N]` 以 GET
+- **CLI**：`cakectl events [--limit N] --follow [--last-event-id ID]` 以 GET
   `/v1/events?stream=1` 消费 SSE，每个事件的 `data` JSON 作为一行输出
   （NDJSON，保留原始事件 JSON）；非 2xx 按通用退出码映射，非 SSE
   `Content-Type` 返回 1，连接/流错误返回 3，服务端正常关闭返回 0。
+  `--last-event-id N` 仅在 `--follow` 时允许，非负整数校验失败退出 2。
+
+## SSE 断点续传（W-22）
+
+- **游标来源**：优先读取 `Last-Event-ID` 请求头，缺失时回退到查询参数
+  `last_event_id`；两者均为空表示无游标。游标必须是非负整数（十进制 int64），
+  非法值在写 SSE 响应头前返回 `400` RFC 7807
+  `code=events.invalid_last_event_id`。游标只影响 SSE 流，JSON
+  `GET /v1/events` 行为不变。
+- **回放语义**：带游标时只回放持久化事件 `id > cursor`，按 `id` 升序输出
+  （旧→新），最多 `limit` 条（默认 100、上限 1000）；先发送 `: connected`
+  注释，再接续实时总线事件。游标超过当前最大事件 id 时无回放，直接进入
+  实时流。若断点之后超过 `limit` 条，只有最早的 `limit` 条被本次回放，
+  客户端可用最后收到的 `id` 再次连接继续追平；无游标时仍回放最近 `limit`
+  条。
+- **实现/回退**：SQLite 实现可选 `store.EventResumer.ListEventsAfter(ctx,
+  afterID, limit)`（`WHERE id > ? ORDER BY id ASC LIMIT ?`）；不实现该接口的
+  Store 回退到 `ListEvents(ctx, limit)` 后过滤 `id > cursor`。查询失败在
+  写 SSE 响应头前返回 `500 server.internal`。
+- **边界**：实时总线事件未持久化、不带 `id`，不能断点续传或跨重连去重；
+  同一长连接中持久化回放与实时事件仍不保证去重。`cakectl --last-event-id`
+  发送请求头，不自动跨断开重连。
 
 ## 远程 mTLS（W-18）
 
@@ -348,7 +372,7 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 | `autorate status [--link wan0]` | GET `/v1/autorate`，可按 `link_id` 过滤；找不到链路退出 1 |
 | `autorate set --link wan0 --mode hybrid` | POST `/v1/autorate/{link}` |
 | `stats [--window 5m]` | GET `/v1/stats`；`available=false` 时打印响应并退出 3 |
-| `events [--limit N] [--follow]` | 默认 GET `/v1/events` 返回 JSON；`--follow` 消费 SSE 并逐行输出事件 JSON（W-19） |
+| `events [--limit N] [--follow [--last-event-id ID]]` | 默认 GET `/v1/events` 返回 JSON；`--follow` 消费 SSE 并逐行输出事件 JSON（W-19）；`--last-event-id N` 发送 `Last-Event-ID` 请求头续传（W-22） |
 | `audit [--since 1h] [--limit N] [--action A] [--actor A]` | `--since` 支持 duration 或 RFC3339，转换为 `since` 查询参数 |
 | `doctor` | 汇总 version/readyz/state/数据面能力/本地平台能力；readyz 非 200 退出 1，服务不可达退出 3 |
 | `db backup --to PATH` | POST `/v1/db/backup`（文件由服务端写出，0600，返回校验摘要） |
