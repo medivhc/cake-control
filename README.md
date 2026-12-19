@@ -3,19 +3,18 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-18 远程 mTLS 与控制面传输加固**。在 W-17 数据生命周期与
-fail-static 基础上，新增远程 TCP mTLS：配置 `tls_cert_file`/`tls_key_file`/
-`tls_client_ca_file` + `tls_allowed_clients` ACL 后，`server.Listen` 强制
-客户端证书链校验（最低 TLS 1.2）并按证书 CommonName/DNS SAN 精确白名单
-鉴权（可叠加 `auth_token` Bearer）；非 loopback 监听必须启用 mTLS；
-`cakectl` 支持 `--server https://... --ca ... --client-cert ... --client-key ...`；
-`auth_token`/TLS 配置变更在热重载时显式要求重启。总覆盖率 76.10%
-（门槛 75%）。真实平台 FlowOwner、DNS 代理、`wintun`/Android `FromFD`、
-Windows pipe deadline 仍未实现；证书热轮换/CRL/OCSP 与按路径 RBAC 未实现；
-`fwdstack` 包转发未组装、`tun-cake` control socket 协议不兼容，G1 真实流量
-e2e 继续诚实标记 blocked（不伪造全绿）。设计基线见
-[docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
+当前状态：**W-19 事件 SSE 实时流与 `cakectl events --follow`**。在 W-18
+远程 mTLS 基础上，补齐控制面事件流：`GET /v1/events?stream=1`（或
+`Accept: text/event-stream`）先按时间正序回放最近持久化事件（默认 100、
+上限 1000），随后推送进程内事件总线实时事件，每 15s 发送注释心跳；
+`cakectl events --follow` 通过相同本地 socket/TCP/mTLS 传输持续读取并逐行
+输出事件 JSON。总覆盖率 76.29%（门槛 75%）。真实平台 FlowOwner、DNS
+代理、`wintun`/Android `FromFD`、Windows pipe deadline 仍未实现；证书热轮换/
+CRL/OCSP 与按路径 RBAC 未实现；`fwdstack` 包转发未组装、`tun-cake` control
+socket 协议不兼容，G1 真实流量 e2e 继续诚实标记 blocked（不伪造全绿）。
+设计基线见 [docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
 [docs/PLATFORMS.md](docs/PLATFORMS.md)、
+[W-19 验收记录](docs/acceptance/w19-sse.md)、
 [W-18 验收记录](docs/acceptance/w18-mtls.md)、
 [W-17 验收记录](docs/acceptance/w17-lifecycle.md)、
 [W-16 验收记录](docs/acceptance/w16-readyz.md) 与
@@ -66,6 +65,7 @@ go run ./cmd/cake-control -config config.yaml
 # 本地 socket 默认权限即认证
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock state
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock stats --window 5m
+go run ./cmd/cakectl --socket /tmp/cake-control/control.sock events --follow
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock doctor
 go run ./cmd/cakectl --socket /tmp/cake-control/control.sock policy apply -f home.json --activate
 
@@ -83,7 +83,7 @@ go run ./cmd/cakectl version
 ```
 
 退出码：`0` 成功；`1` 校验/应用失败；`2` 用法错误；`3` 数据面/服务不可用；
-`4` 需要重启。`events --follow` 与在线 `db migrate` 当前返回明确错误。
+`4` 需要重启。在线 `db migrate` 当前返回明确错误。
 
 ## 模块
 
@@ -100,7 +100,7 @@ go run ./cmd/cakectl version
 | `internal/reconcile` | desired → applied、回滚、退避与 apply/rollback 指标 |
 | `internal/telemetry` | 快照 ring/1m rollup/降采样、事件聚合、`/metrics` 指标 |
 | `internal/event` | 带 severity 的进程内事件总线与 telemetry 观察者 |
-| `internal/server` | HTTP/JSON/Prometheus、Unix socket/pipe、peercred/ACL/Bearer 认证 |
+| `internal/server` | HTTP/JSON/Prometheus/SSE、Unix socket/pipe、peercred/ACL/Bearer 认证 |
 | `internal/audit` | 审计哈希链 |
 | `internal/platform` | 三平台能力、路径、服务生命周期、本地拨号 |
 | `internal/pipe` | 无额外依赖的 Windows named pipe（x/sys/windows） |
@@ -113,6 +113,7 @@ go run ./cmd/cakectl version
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
 - [HTTP API 与 CLI](docs/API.md)
+- [W-19 事件 SSE 实时流验收记录](docs/acceptance/w19-sse.md)
 - [W-18 远程 mTLS 验收记录](docs/acceptance/w18-mtls.md)
 - [W-17 数据生命周期/fail-static 验收记录](docs/acceptance/w17-lifecycle.md)
 - [W-16 readyz/覆盖率验收记录](docs/acceptance/w16-readyz.md)

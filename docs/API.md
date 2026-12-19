@@ -1,4 +1,4 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
@@ -6,7 +6,7 @@ W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再
 `/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”；W-16 补齐
 `/v1/readyz` 联合健康检查，详见“健康检查（W-16）”；W-17 接入保留清理、
 备份校验端点与 `last_good.json` 只读降级，详见“数据生命周期（W-17）”；
-W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”。
+W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”。
 
 ## 基础端点
 
@@ -60,7 +60,7 @@ generation，并返回 warning，不伪造 `applied`。
 | POST | `/v1/autorate/{link}` | `{"mode":"off\|cake-ingress\|codel\|hybrid"}` 切换模式并持久化；未接线时返回 `409 autorate.not_implemented`，不返回 501 |
 | GET | `/v1/stats` | telemetry 最近快照/rollup/事件聚合；`available=false` 表示尚无样本 |
 | GET | `/metrics`、`/v1/metrics` | Prometheus 文本指标（DESIGN §11.1 + `cake_control_events_total`） |
-| GET | `/v1/events` | 最近事件，`?limit=` 默认 100、上限 1000 |
+| GET | `/v1/events` | 最近事件，`?limit=` 默认 100、上限 1000；`?stream=1`（或 `Accept: text/event-stream`）进入 SSE 实时流（W-19） |
 | GET | `/v1/audit` | 审计链，支持 `actor/action/object_type/object_id/since/until/limit` |
 | POST | `/v1/db/backup` | `{"path":...}` 或使用 `db_path.backup-<unix>`；SQLite 在线备份并校验，返回 `schema_version/migrations/size_bytes/sha256` |
 | POST | `/v1/db/verify` | `{"path":...}` 只读校验备份（integrity_check + 迁移 checksum），成功 `200`，无效 `422 backup.invalid` |
@@ -224,9 +224,33 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   首次 hello 失败时按 1s→2s→…→30s 指数退避后台重连（VirtualClock 可测），
   `Stop` 取消后台重试并标记离线。server 的
   `POST /v1/dataplanes/{name}/reconnect` 走该路径，未知名字 `404`，失败 `503`。
-- **明确未实现**：`cakectl events --follow`（server 无 SSE 端点）返回明确
-  错误并退出 1；`cakectl db migrate`（迁移在 daemon 启动时自动执行，无在线
-  迁移端点）返回明确错误并退出 1。
+- **明确未实现**：`cakectl db migrate`（迁移在 daemon 启动时自动执行，无在线
+  迁移端点）返回明确错误并退出 1。`cakectl events --follow` 已在 W-19 接入
+  SSE（见下文“事件 SSE 流（W-19）”）。
+
+## 事件 SSE 流（W-19）
+
+- **端点**：`GET /v1/events?stream=1[&limit=N]`，或携带
+  `Accept: text/event-stream` 且未显式 `?stream=0`。`?stream=0/false` 始终返回
+  原有 JSON 形状；认证/传输（本地 socket/pipe、Bearer、mTLS）与普通端点一致。
+- **响应**：`200`，`Content-Type: text/event-stream`，
+  `Cache-Control: no-cache`、`Connection: keep-alive`、
+  `X-Accel-Buffering: no`；无 Store 时返回 `503 server.unavailable`，响应端不支持
+  Flush 时返回 `500 server.streaming_unsupported`。
+- **顺序与回放**：连接建立后先发送 `: connected` 注释，随后按时间正序
+  （旧→新）回放最近 `limit` 条持久化事件（默认 100、上限 1000），每条带
+  `id: <event_id>` 与 `data: <event JSON>`；
+- **实时事件**：回放完成后转发进程内事件总线的实时事件（`Code=kind`、
+  `Message`、`Severity`、`LinkID`、代际写入 `DetailJSON={"generation":N}`）；
+  总线事件未持久化，不输出 `id` 字段（事件 JSON 中 `ID=0`）。订阅缓冲 64，
+  慢订阅者按事件总线语义丢弃而不阻塞 apply。
+- **心跳/结束**：每 15s 发送 `: keep-alive` 注释；客户端断开、事件总线关闭或
+  写入失败时结束。SSE 事件 `data` 使用与 `GET /v1/events` 相同的事件 JSON
+  字段形状；同一长连接中途不保证跨重放/实时去重。
+- **CLI**：`cakectl events --follow [--limit N]` 以 GET
+  `/v1/events?stream=1` 消费 SSE，每个事件的 `data` JSON 作为一行输出
+  （NDJSON，保留原始事件 JSON）；非 2xx 按通用退出码映射，非 SSE
+  `Content-Type` 返回 1，连接/流错误返回 3，服务端正常关闭返回 0。
 
 ## 远程 mTLS（W-18）
 
@@ -281,7 +305,7 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 | `autorate status [--link wan0]` | GET `/v1/autorate`，可按 `link_id` 过滤；找不到链路退出 1 |
 | `autorate set --link wan0 --mode hybrid` | POST `/v1/autorate/{link}` |
 | `stats [--window 5m]` | GET `/v1/stats`；`available=false` 时打印响应并退出 3 |
-| `events [--limit N]` | GET `/v1/events`；`--follow` 明确不支持 |
+| `events [--limit N] [--follow]` | 默认 GET `/v1/events` 返回 JSON；`--follow` 消费 SSE 并逐行输出事件 JSON（W-19） |
 | `audit [--since 1h] [--limit N] [--action A] [--actor A]` | `--since` 支持 duration 或 RFC3339，转换为 `since` 查询参数 |
 | `doctor` | 汇总 version/readyz/state/数据面能力/本地平台能力；readyz 非 200 退出 1，服务不可达退出 3 |
 | `db backup --to PATH` | POST `/v1/db/backup`（文件由服务端写出，0600，返回校验摘要） |

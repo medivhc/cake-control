@@ -569,6 +569,7 @@ func (c *Controller) Handler(version, commit string) http.Handler {
 		Registry:  c.registry,
 		Activator: c,
 		Autorate:  c,
+		Events:    c.events,
 	})
 	return srv.Handler()
 }

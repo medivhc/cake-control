@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -21,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -209,6 +211,22 @@ func clientTLSConfig(g globalOpts) (*tls.Config, error) {
 		cfg.Certificates = []tls.Certificate{pair}
 	}
 	return cfg, nil
+}
+
+// stream 发起长连接请求（SSE）：禁用整体 client timeout，保留与普通请求相同
+// 的传输/TLS/mTLS/本地 socket 配置；调用方负责关闭响应体。
+func (c *apiClient) stream(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	client := *c.http
+	client.Timeout = 0
+	return client.Do(req)
 }
 
 func (c *apiClient) do(method, path string, body []byte) (int, []byte, error) {
@@ -548,15 +566,84 @@ func cmdEvents(args []string, cl *apiClient, out, errOut io.Writer) int {
 		usageLine(errOut, "events [--limit N] [--follow]")
 		return exitUsage
 	}
-	if *follow {
-		fmt.Fprintln(errOut, "cakectl: events --follow is not implemented: server does not expose an SSE stream endpoint")
-		return exitFailed
-	}
 	path := "/v1/events"
+	if *follow {
+		q := url.Values{"stream": {"1"}}
+		if *limit > 0 {
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		return followEvents(cl, path+"?"+q.Encode(), out, errOut)
+	}
 	if *limit > 0 {
 		path += "?" + url.Values{"limit": {fmt.Sprint(*limit)}}.Encode()
 	}
 	return callAndPrint(cl, http.MethodGet, path, nil, out, errOut)
+}
+
+// followEvents 消费 SSE 流，把每个事件的 data JSON 作为一行输出（NDJSON）。
+// 连接被服务端正常关闭返回 0；非 2xx 按通用错误映射退出；流解析/传输错误
+// 返回数据面/服务不可用（3）。
+func followEvents(cl *apiClient, path string, out, errOut io.Writer) int {
+	resp, err := cl.stream(context.Background(), path)
+	if err != nil {
+		fmt.Fprintf(errOut, "cakectl: %v\n", err)
+		return exitDataPlaneDown
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		return printResponse(resp.StatusCode, data, out, errOut)
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "text/event-stream") {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		fmt.Fprintf(errOut, "cakectl: expected text/event-stream, got %q\n", resp.Header.Get("Content-Type"))
+		if len(bytes.TrimSpace(data)) > 0 {
+			_, _ = errOut.Write(ensureNL(data))
+		}
+		return exitFailed
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	var dataLines []string
+	emit := func() error {
+		if len(dataLines) == 0 {
+			return nil
+		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = dataLines[:0]
+		_, err := io.WriteString(out, payload+"\n")
+		return err
+	}
+	for scanner.Scan() {
+		line := strings.TrimSuffix(scanner.Text(), "\r")
+		if line == "" {
+			if err := emit(); err != nil {
+				fmt.Fprintf(errOut, "cakectl: write output: %v\n", err)
+				return exitFailed
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, val, found := strings.Cut(line, ":")
+		if found && strings.HasPrefix(val, " ") {
+			val = val[1:]
+		}
+		if field == "data" {
+			dataLines = append(dataLines, val)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintf(errOut, "cakectl: %v\n", err)
+		return exitDataPlaneDown
+	}
+	if err := emit(); err != nil {
+		fmt.Fprintf(errOut, "cakectl: write output: %v\n", err)
+		return exitFailed
+	}
+	return exitOK
 }
 
 func cmdAudit(args []string, cl *apiClient, out, errOut io.Writer) int {

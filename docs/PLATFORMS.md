@@ -1,4 +1,4 @@
-# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS）
+# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流）
 
 状态：W-14 已交付**控制面侧**平台集成：daemon/CLI 接线、本地认证、服务
 生命周期、配置加载与交叉构建；W-15 补齐 telemetry、Prometheus 指标、
@@ -7,14 +7,17 @@
 在线与 autorate 失败探测）并收紧覆盖率门槛；W-17 补齐 retention 清理、
 增量回收、备份校验（API/CLI）与 `last_good.json` 只读降级启动；W-18 补齐
 TCP 远程 mTLS（客户端证书链 + CN/DNS SAN ACL，可选 Bearer 叠加）、`cakectl`
-HTTPS 参数与 `auth_token`/TLS 重载保护。
+HTTPS 参数与 `auth_token`/TLS 重载保护；W-19 补齐控制面事件 SSE 实时流
+（`GET /v1/events?stream=1`）与 `cakectl events --follow`，三种传输复用同一
+handler/认证边界。
 **真实数据面平台适配与上游 G1 流量场景仍未实现/验证**（见下方
 “未实现/未验证”）。设计能力矩阵以 [DESIGN.md §9](DESIGN.md#9-平台集成w-14)
 为准，验收记录见 [acceptance/w14-platform.md](acceptance/w14-platform.md)、
 [acceptance/w15-e2e.md](acceptance/w15-e2e.md)、
 [acceptance/w16-readyz.md](acceptance/w16-readyz.md)、
-[acceptance/w17-lifecycle.md](acceptance/w17-lifecycle.md) 与
-[acceptance/w18-mtls.md](acceptance/w18-mtls.md)。
+[acceptance/w17-lifecycle.md](acceptance/w17-lifecycle.md)、
+[acceptance/w18-mtls.md](acceptance/w18-mtls.md) 与
+[acceptance/w19-sse.md](acceptance/w19-sse.md)。
 
 ## 构建矩阵
 
@@ -50,7 +53,7 @@ Windows 端点由 `platform.DefaultPaths()` 给出，CLI/daemon 可通过 `--soc
 | 显式 TCP 开发模式 | loopback + `auth_token` + `RequireBearer` | 同 | 同 | 非 loopback 未启用 mTLS 被拒绝 |
 | 远程 mTLS | TLS≥1.2 + 客户端证书链 + CN/DNS SAN ACL（+可选 Bearer）；`cakectl --server https --ca --client-cert --client-key` | 同（Go TLS） | 同（库/控制面 handler） | Linux 单测/端到端本地 TLS 验证；Windows/Android 仅交叉构建，未做远程网络真机验证 |
 | 配置 | YAML/JSON，`Config.Load` | 同 | 由 `mobile.Start` 注入 | 见 `internal/config` |
-| 控制面 server | `control.Controller.Handler` + `server.Listen` | 同（named pipe listener） | 通过 Go handler | handler 在 httptest 可直接测 |
+| 控制面 server | `control.Controller.Handler` + `server.Listen` | 同（named pipe listener） | 通过 Go handler | handler 在 httptest 可直接测；SSE 事件流（W-19）复用同一传输/认证，本地 socket 单测覆盖 |
 | 数据面监督 | `internal/dataplane.Registry/Supervisor` 退避重连/事件 | 同 | 同 | 1s→30s 指数退避，VirtualClock 单测 |
 | telemetry 轮询/指标 | `control.Start` 周期 `Snapshot`→`/v1/stats`、`/metrics` | 同 | 同 | ring/1m rollup/降采样/事件聚合与 §11.1 指标；无数据面时 `available=false` |
 | CI/测试 | `scripts/check.sh` + GitHub Actions | `windows-test` job（交叉构建与单测） | `cross-build` matrix（Android/arm64） | 覆盖率门槛、race、四目标构建；Windows/Android 运行期冒烟未验证 |
@@ -152,7 +155,7 @@ WantedBy=multi-user.target
   限速/autorate/分流/热更新/故障恢复真实流量断言尚未运行；当前只验证
   netns/veth/TUN 准备、真实 `tun-cake` 启动与 status、真实
   `cake-control` 控制面/指标冒烟。
-- **覆盖率目标**：当前总覆盖率约 76.10%，W-16 起 CI 门槛为总覆盖率 75%
+- **覆盖率目标**：当前总覆盖率约 76.29%，W-16 起 CI 门槛为总覆盖率 75%
   与 telemetry 85%；多个核心包（server/store/platform/tuncake 等）仍低于
   85%，未用排除文件或虚高阈值伪报达标。
 - **run-time 验证**：本环境为 Linux/amd64，只完成了交叉构建与 Linux
