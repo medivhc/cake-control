@@ -1,17 +1,20 @@
-# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性 + W-16 健康检查 + W-17 数据生命周期）
+# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS）
 
 状态：W-14 已交付**控制面侧**平台集成：daemon/CLI 接线、本地认证、服务
 生命周期、配置加载与交叉构建；W-15 补齐 telemetry、Prometheus 指标、
 覆盖率门槛、CI 矩阵与诚实报 blocked/skipped 的 Linux netns/TUN e2e；W-16
 补齐 `/v1/readyz` 联合健康检查（含 SQLite 迁移/可写、策略重编译、数据面
 在线与 autorate 失败探测）并收紧覆盖率门槛；W-17 补齐 retention 清理、
-增量回收、备份校验（API/CLI）与 `last_good.json` 只读降级启动。
+增量回收、备份校验（API/CLI）与 `last_good.json` 只读降级启动；W-18 补齐
+TCP 远程 mTLS（客户端证书链 + CN/DNS SAN ACL，可选 Bearer 叠加）、`cakectl`
+HTTPS 参数与 `auth_token`/TLS 重载保护。
 **真实数据面平台适配与上游 G1 流量场景仍未实现/验证**（见下方
 “未实现/未验证”）。设计能力矩阵以 [DESIGN.md §9](DESIGN.md#9-平台集成w-14)
 为准，验收记录见 [acceptance/w14-platform.md](acceptance/w14-platform.md)、
 [acceptance/w15-e2e.md](acceptance/w15-e2e.md)、
-[acceptance/w16-readyz.md](acceptance/w16-readyz.md) 与
-[acceptance/w17-lifecycle.md](acceptance/w17-lifecycle.md)。
+[acceptance/w16-readyz.md](acceptance/w16-readyz.md)、
+[acceptance/w17-lifecycle.md](acceptance/w17-lifecycle.md) 与
+[acceptance/w18-mtls.md](acceptance/w18-mtls.md)。
 
 ## 构建矩阵
 
@@ -44,13 +47,14 @@ Windows 端点由 `platform.DefaultPaths()` 给出，CLI/daemon 可通过 `--soc
 |---|---|---|---|---|
 | 服务/生命周期 | systemd `sd_notify`（可选）+ `SIGHUP`/`SIGTERM`/`SIGINT` | `svc.Run("cake-control")` + Stop/Shutdown + Application 事件日志（尽力写入） | `mobile.Start/Stop` 进程内控制面 | Windows/Android 真机未运行验证 |
 | 本地认证 | Unix socket 0600 + Accept 时 `SO_PEERCRED`（同 UID 或 root） | named pipe SDDL ACL（Administrators/LocalSystem/服务 SID） | 进程内调用，无 socket | `PeerAllowed(nil)`/TCP 恒拒绝 |
-| 显式 TCP 开发模式 | loopback + `auth_token` + `RequireBearer` | 同 | 同 | 非 loopback 配置被拒绝；mTLS 未实现 |
+| 显式 TCP 开发模式 | loopback + `auth_token` + `RequireBearer` | 同 | 同 | 非 loopback 未启用 mTLS 被拒绝 |
+| 远程 mTLS | TLS≥1.2 + 客户端证书链 + CN/DNS SAN ACL（+可选 Bearer）；`cakectl --server https --ca --client-cert --client-key` | 同（Go TLS） | 同（库/控制面 handler） | Linux 单测/端到端本地 TLS 验证；Windows/Android 仅交叉构建，未做远程网络真机验证 |
 | 配置 | YAML/JSON，`Config.Load` | 同 | 由 `mobile.Start` 注入 | 见 `internal/config` |
 | 控制面 server | `control.Controller.Handler` + `server.Listen` | 同（named pipe listener） | 通过 Go handler | handler 在 httptest 可直接测 |
 | 数据面监督 | `internal/dataplane.Registry/Supervisor` 退避重连/事件 | 同 | 同 | 1s→30s 指数退避，VirtualClock 单测 |
 | telemetry 轮询/指标 | `control.Start` 周期 `Snapshot`→`/v1/stats`、`/metrics` | 同 | 同 | ring/1m rollup/降采样/事件聚合与 §11.1 指标；无数据面时 `available=false` |
 | CI/测试 | `scripts/check.sh` + GitHub Actions | `windows-test` job（交叉构建与单测） | `cross-build` matrix（Android/arm64） | 覆盖率门槛、race、四目标构建；Windows/Android 运行期冒烟未验证 |
-| CLI | `cakectl` 本地 socket / `--server --token` | 本地 pipe / TCP 开发模式 | 不适用（库形态） | 见 `docs/API.md` |
+| CLI | `cakectl` 本地 socket / `--server --token` / `https --ca --client-cert --client-key` | 本地 pipe / TCP 开发模式 / HTTPS | 不适用（库形态） | 见 `docs/API.md` |
 
 ### Linux systemd 示例（Type=notify 可选）
 
@@ -140,12 +144,15 @@ WantedBy=multi-user.target
 - **Windows 管道超时**：HTTP server 的 Read/WriteTimeout 依赖 `net.Conn`
   deadline；当前 `pipeConn.Set*Deadline` 为 no-op，请求体 1MiB 上限仍由
   handler 强制。需真实 Windows 测试后补齐。
-- **mTLS/远程模式**：配置仅允许 loopback TCP 开发模式，远程 mTLS 未实现。
+- **mTLS/远程模式**：W-18 已实现控制面侧 mTLS（证书链 + CN/DNS SAN ACL，
+  可选叠加 Bearer）与 `cakectl` HTTPS 客户端参数；未实现证书在线热轮换、
+  CRL/OCSP、按路径/动作 RBAC 或多租户。未在真实跨主机网络/Windows/Android
+  运行期验证，本机只做 Linux loopback TLS 测试与四目标交叉构建。
 - **G1 真实流量 e2e**：`fwdstack` 包转发未组装、`tun-cake` admin 协议不兼容，
   限速/autorate/分流/热更新/故障恢复真实流量断言尚未运行；当前只验证
   netns/veth/TUN 准备、真实 `tun-cake` 启动与 status、真实
   `cake-control` 控制面/指标冒烟。
-- **覆盖率目标**：当前总覆盖率约 76.06%，W-16 起 CI 门槛为总覆盖率 75%
+- **覆盖率目标**：当前总覆盖率约 76.10%，W-16 起 CI 门槛为总覆盖率 75%
   与 telemetry 85%；多个核心包（server/store/platform/tuncake 等）仍低于
   85%，未用排除文件或虚高阈值伪报达标。
 - **run-time 验证**：本环境为 Linux/amd64，只完成了交叉构建与 Linux

@@ -70,6 +70,26 @@ func TestValidateRejectsUnsafeOrInvalidRuntimeConfig(t *testing.T) {
 		{"log level", func(c *Config) { c.LogLevel = "verbose" }, "log_level"},
 		{"negative retention", func(c *Config) { c.Retention.EventsDays = -1 }, "retention"},
 		{"tcp without token", func(c *Config) { c.Listen = "127.0.0.1:8080" }, "auth_token"},
+		{"tls without listen", func(c *Config) { c.TLSCertFile = "cert.pem" }, "TLS settings require listen"},
+		{"tls partial", func(c *Config) {
+			c.Listen = "0.0.0.0:8443"
+			c.TLSCertFile = "cert.pem"
+			c.TLSKeyFile = "key.pem"
+			c.TLSClientCAFile = "ca.pem"
+		}, "tls_allowed_clients"},
+		{"tls missing ca", func(c *Config) {
+			c.Listen = "127.0.0.1:8443"
+			c.TLSCertFile = "cert.pem"
+			c.TLSKeyFile = "key.pem"
+			c.TLSAllowedClients = []string{"client"}
+		}, "tls_client_ca_file"},
+		{"tls empty allowed entry", func(c *Config) {
+			c.Listen = "127.0.0.1:8443"
+			c.TLSCertFile = "cert.pem"
+			c.TLSKeyFile = "key.pem"
+			c.TLSClientCAFile = "ca.pem"
+			c.TLSAllowedClients = []string{" "}
+		}, "tls_allowed_clients"},
 		{"tcp non-loopback", func(c *Config) {
 			c.Listen = "0.0.0.0:8080"
 			c.AuthToken = "secret"
@@ -96,6 +116,53 @@ func TestValidateRejectsUnsafeOrInvalidRuntimeConfig(t *testing.T) {
 	ok.Listen = "localhost:8080"
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("valid localhost TCP config: %v", err)
+	}
+	// Remote mTLS config accepts non-loopback host without bearer token.
+	mtls := Default()
+	mtls.Listen = "0.0.0.0:8443"
+	mtls.TLSCertFile = "/etc/cake/cert.pem"
+	mtls.TLSKeyFile = "/etc/cake/key.pem"
+	mtls.TLSClientCAFile = "/etc/cake/ca.pem"
+	mtls.TLSAllowedClients = []string{"cake-admin"}
+	if !mtls.TLSConfigured() {
+		t.Fatal("TLSConfigured() = false")
+	}
+	if err := mtls.Validate(); err != nil {
+		t.Fatalf("valid remote mTLS config: %v", err)
+	}
+	// mTLS also works on loopback with optional bearer token.
+	mtls.Listen = "127.0.0.1:8443"
+	mtls.AuthToken = "secret"
+	if err := mtls.Validate(); err != nil {
+		t.Fatalf("valid loopback mTLS config: %v", err)
+	}
+	if (Default()).TLSConfigured() {
+		t.Fatal("default config must not enable TLS")
+	}
+}
+
+func TestLoadYAMLMTLSFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mtls.yaml")
+	body := `db_path: /tmp/mtls/state.db
+listen: 0.0.0.0:8443
+tls_cert_file: /tmp/mtls/server.crt
+tls_key_file: /tmp/mtls/server.key
+tls_client_ca_file: /tmp/mtls/ca.crt
+tls_allowed_clients:
+  - ops-laptop
+  - cakectl
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Listen != "0.0.0.0:8443" || cfg.TLSCertFile != "/tmp/mtls/server.crt" ||
+		len(cfg.TLSAllowedClients) != 2 || cfg.TLSAllowedClients[1] != "cakectl" {
+		t.Fatalf("mtls config = %+v", cfg)
 	}
 }
 

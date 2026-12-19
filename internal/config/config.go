@@ -16,13 +16,19 @@ import (
 //
 // W-14 起支持 YAML（默认）与既有 JSON；字段名保持 snake_case 兼容。
 type Config struct {
-	DBPath          string `json:"db_path" yaml:"db_path"`
-	Listen          string `json:"listen" yaml:"listen"`
-	Socket          string `json:"socket" yaml:"socket"`
-	AuthToken       string `json:"auth_token" yaml:"auth_token"`
-	DataplaneSocket string `json:"dataplane_socket" yaml:"dataplane_socket"`
-	TickMS          int    `json:"tick_ms" yaml:"tick_ms"`
-	ApplyTimeoutMS  int    `json:"apply_timeout_ms" yaml:"apply_timeout_ms"`
+	DBPath    string `json:"db_path" yaml:"db_path"`
+	Listen    string `json:"listen" yaml:"listen"`
+	Socket    string `json:"socket" yaml:"socket"`
+	AuthToken string `json:"auth_token" yaml:"auth_token"`
+	// TLSCertFile/TLSKeyFile/TLSClientCAFile 启用远程 mTLS（W-18）；
+	// TLSAllowedClients 是客户端证书 CommonName/DNS SAN 白名单（ACL）。
+	TLSCertFile       string   `json:"tls_cert_file" yaml:"tls_cert_file"`
+	TLSKeyFile        string   `json:"tls_key_file" yaml:"tls_key_file"`
+	TLSClientCAFile   string   `json:"tls_client_ca_file" yaml:"tls_client_ca_file"`
+	TLSAllowedClients []string `json:"tls_allowed_clients" yaml:"tls_allowed_clients"`
+	DataplaneSocket   string   `json:"dataplane_socket" yaml:"dataplane_socket"`
+	TickMS            int      `json:"tick_ms" yaml:"tick_ms"`
+	ApplyTimeoutMS    int      `json:"apply_timeout_ms" yaml:"apply_timeout_ms"`
 	// RequireDataPlane 控制 /v1/readyz 是否要求至少一个数据面在线（§11.2）。
 	RequireDataPlane bool      `json:"require_dataplane" yaml:"require_dataplane"`
 	LogLevel         string    `json:"log_level" yaml:"log_level"`
@@ -103,9 +109,27 @@ func (c Config) Validate() error {
 		c.Retention.SamplesDays < 0 || c.Retention.TelemetryDays < 0 {
 		return errors.New("config: retention days must be >= 0")
 	}
+	tlsOn := c.TLSConfigured()
+	if tlsOn {
+		if strings.TrimSpace(c.Listen) == "" {
+			return errors.New("config: TLS settings require listen")
+		}
+		if strings.TrimSpace(c.TLSCertFile) == "" || strings.TrimSpace(c.TLSKeyFile) == "" ||
+			strings.TrimSpace(c.TLSClientCAFile) == "" {
+			return errors.New("config: mTLS requires tls_cert_file, tls_key_file and tls_client_ca_file")
+		}
+		if len(c.TLSAllowedClients) == 0 {
+			return errors.New("config: mTLS requires tls_allowed_clients (ACL)")
+		}
+		for _, name := range c.TLSAllowedClients {
+			if strings.TrimSpace(name) == "" {
+				return errors.New("config: tls_allowed_clients entries must be non-empty")
+			}
+		}
+	}
 	if strings.TrimSpace(c.Listen) != "" {
-		if strings.TrimSpace(c.AuthToken) == "" {
-			return errors.New("config: listen (TCP dev mode) requires auth_token")
+		if !tlsOn && strings.TrimSpace(c.AuthToken) == "" {
+			return errors.New("config: listen (TCP dev mode) requires auth_token or mTLS")
 		}
 		host, port, err := net.SplitHostPort(c.Listen)
 		if err != nil {
@@ -120,9 +144,17 @@ func (c Config) Validate() error {
 		if !strings.EqualFold(host, "localhost") {
 			ip := net.ParseIP(host)
 			if ip == nil || !ip.IsLoopback() {
-				return fmt.Errorf("config: listen host %q is not loopback; remote access requires mTLS", host)
+				if !tlsOn {
+					return fmt.Errorf("config: listen host %q is not loopback; remote access requires mTLS", host)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// TLSConfigured 表示配置中是否启用了 mTLS（任一 TLS 字段非空）。
+func (c Config) TLSConfigured() bool {
+	return strings.TrimSpace(c.TLSCertFile) != "" || strings.TrimSpace(c.TLSKeyFile) != "" ||
+		strings.TrimSpace(c.TLSClientCAFile) != "" || len(c.TLSAllowedClients) > 0
 }
