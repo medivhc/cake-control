@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // 纯 Go SQLite 驱动，见 docs/DESIGN.md §5.1
@@ -35,8 +36,24 @@ type OpenOptions struct {
 
 // SQLite 是 Store 的纯 Go 实现。
 type SQLite struct {
-	db   *sql.DB
-	path string
+	db        *sql.DB
+	path      string
+	migrateMu sync.Mutex
+}
+
+// MigrationReport 是一次前向迁移执行的结果（W-21）。
+// AppliedMigrations 只统计本次调用新应用的迁移；重复调用为 0。
+type MigrationReport struct {
+	SchemaVersion         int
+	ExpectedSchemaVersion int
+	Migrations            int
+	AppliedMigrations     int
+}
+
+// MigrationReporter 是可选接口：SQLite 通过它返回精确的迁移计数；
+// 不加入 Store 接口以保持既有 Store 替身兼容。
+type MigrationReporter interface {
+	MigrateWithReport(ctx context.Context) (MigrationReport, error)
 }
 
 // Open 打开数据库并设置 WAL/foreign_keys/busy_timeout 等 PRAGMA。
@@ -76,27 +93,43 @@ func Open(ctx context.Context, opts OpenOptions) (*SQLite, error) {
 
 // Migrate 前向执行 embed.FS 中的迁移；重复执行幂等，checksum 不符时拒绝。
 func (s *SQLite) Migrate(ctx context.Context) error {
+	_, err := s.MigrateWithReport(ctx)
+	return err
+}
+
+// MigrateWithReport 与 Migrate 相同，但返回本次新应用的迁移数量与 schema
+// 版本。migrateMu 串行化同一进程内的在线迁移调用，避免并发请求重复执行
+// 0001 等非幂等 DDL；跨进程并发仍由 SQLite 锁与 busy_timeout 约束。
+func (s *SQLite) MigrateWithReport(ctx context.Context) (MigrationReport, error) {
+	var report MigrationReport
+	s.migrateMu.Lock()
+	defer s.migrateMu.Unlock()
+
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version INTEGER PRIMARY KEY,
 		name TEXT NOT NULL,
 		checksum TEXT NOT NULL,
 		applied_at_ms INTEGER NOT NULL
 	)`); err != nil {
-		return fmt.Errorf("store: create schema_migrations: %w", err)
+		return report, fmt.Errorf("store: create schema_migrations: %w", err)
 	}
 	names, err := fs.Glob(migrationFS, "migrations/*.sql")
 	if err != nil {
-		return fmt.Errorf("store: list migrations: %w", err)
+		return report, fmt.Errorf("store: list migrations: %w", err)
 	}
 	sort.Strings(names)
+	report.Migrations = len(names)
 	for _, name := range names {
 		version, _, ok := parseMigrationName(filepath.Base(name))
 		if !ok {
-			return fmt.Errorf("store: bad migration name %q", name)
+			return report, fmt.Errorf("store: bad migration name %q", name)
+		}
+		if version > report.ExpectedSchemaVersion {
+			report.ExpectedSchemaVersion = version
 		}
 		data, err := migrationFS.ReadFile(name)
 		if err != nil {
-			return fmt.Errorf("store: read migration %s: %w", name, err)
+			return report, fmt.Errorf("store: read migration %s: %w", name, err)
 		}
 		sum := checksum(data)
 		var existing string
@@ -105,31 +138,39 @@ func (s *SQLite) Migrate(ctx context.Context) error {
 		switch {
 		case err == nil:
 			if existing != sum {
-				return fmt.Errorf("store: migration %d checksum mismatch", version)
+				return report, fmt.Errorf("store: migration %d checksum mismatch", version)
 			}
 			continue
 		case !errors.Is(err, sql.ErrNoRows):
-			return fmt.Errorf("store: read migration state: %w", err)
+			return report, fmt.Errorf("store: read migration state: %w", err)
 		}
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
-			return fmt.Errorf("store: begin migration %d: %w", version, err)
+			return report, fmt.Errorf("store: begin migration %d: %w", version, err)
 		}
 		if _, err := tx.ExecContext(ctx, string(data)); err != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("store: apply migration %d: %w", version, err)
+			return report, fmt.Errorf("store: apply migration %d: %w", version, err)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO schema_migrations(version, name, checksum, applied_at_ms)
 			 VALUES(?, ?, ?, ?)`, version, filepath.Base(name), sum, nowMS()); err != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("store: record migration %d: %w", version, err)
+			return report, fmt.Errorf("store: record migration %d: %w", version, err)
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("store: commit migration %d: %w", version, err)
+			return report, fmt.Errorf("store: commit migration %d: %w", version, err)
 		}
+		report.AppliedMigrations++
 	}
-	return s.ensureIncrementalAutoVacuum(ctx)
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&report.SchemaVersion); err != nil {
+		return report, fmt.Errorf("store: read schema version: %w", err)
+	}
+	if err := s.ensureIncrementalAutoVacuum(ctx); err != nil {
+		return report, err
+	}
+	return report, nil
 }
 
 // ensureIncrementalAutoVacuum 把新库或旧库切换为 auto_vacuum=INCREMENTAL。

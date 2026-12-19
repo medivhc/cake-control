@@ -708,8 +708,12 @@ func cmdDB(args []string, cl *apiClient, out, errOut io.Writer) int {
 		payload, _ := json.Marshal(map[string]string{"path": *file})
 		return callAndPrint(cl, http.MethodPost, "/v1/db/verify", payload, out, errOut)
 	case "migrate":
-		fmt.Fprintln(errOut, "cakectl: db migrate is not available over the API; cake-control runs SQLite migrations automatically at startup")
-		return exitFailed
+		fs := newFlagSet("db migrate", errOut)
+		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 {
+			usageLine(errOut, "db migrate")
+			return exitUsage
+		}
+		return callAndPrint(cl, http.MethodPost, "/v1/db/migrate", nil, out, errOut)
 	default:
 		usageLine(errOut, "db backup --to PATH | db verify --file PATH | db migrate")
 		return exitUsage

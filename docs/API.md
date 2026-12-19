@@ -1,4 +1,4 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换 + W-21 在线数据库迁移）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
@@ -6,7 +6,7 @@ W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再
 `/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”；W-16 补齐
 `/v1/readyz` 联合健康检查，详见“健康检查（W-16）”；W-17 接入保留清理、
 备份校验端点与 `last_good.json` 只读降级，详见“数据生命周期（W-17）”；
-W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”；W-20 支持 TCP/mTLS 传输凭证 SIGHUP 原子热轮换，详见“传输凭证热轮换（W-20）”。
+W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”；W-20 支持 TCP/mTLS 传输凭证 SIGHUP 原子热轮换，详见“传输凭证热轮换（W-20）”；W-21 接入显式在线前向迁移端点与 `cakectl db migrate`，详见“在线数据库迁移（W-21）”。
 
 ## 基础端点
 
@@ -64,6 +64,7 @@ generation，并返回 warning，不伪造 `applied`。
 | GET | `/v1/audit` | 审计链，支持 `actor/action/object_type/object_id/since/until/limit` |
 | POST | `/v1/db/backup` | `{"path":...}` 或使用 `db_path.backup-<unix>`；SQLite 在线备份并校验，返回 `schema_version/migrations/size_bytes/sha256` |
 | POST | `/v1/db/verify` | `{"path":...}` 只读校验备份（integrity_check + 迁移 checksum），成功 `200`，无效 `422 backup.invalid` |
+| POST | `/v1/db/migrate` | 在线幂等执行嵌入的前向迁移，返回 `schema_version/expected_schema_version/migrations/applied_migrations`（W-21） |
 | POST | `/v1/dataplanes/{name}/reconnect` | `hello/describe` 重新协商并返回 capabilities |
 | POST | `/v1/dataplanes/{name}/restart` | 控制面不自动重启数据面；返回 `409 dataplane.restart_requires_operator` |
 
@@ -225,9 +226,10 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   首次 hello 失败时按 1s→2s→…→30s 指数退避后台重连（VirtualClock 可测），
   `Stop` 取消后台重试并标记离线。server 的
   `POST /v1/dataplanes/{name}/reconnect` 走该路径，未知名字 `404`，失败 `503`。
-- **明确未实现**：`cakectl db migrate`（迁移在 daemon 启动时自动执行，无在线
-  迁移端点）返回明确错误并退出 1。`cakectl events --follow` 已在 W-19 接入
-  SSE（见下文“事件 SSE 流（W-19）”）。
+- **在线迁移**：W-21 起 `POST /v1/db/migrate` 与 `cakectl db migrate` 可按需
+  幂等执行嵌入的前向迁移（见下文“在线数据库迁移（W-21）”）；daemon 启动时
+  仍会自动迁移到最新版本。`cakectl events --follow` 已在 W-19 接入 SSE
+  （见下文“事件 SSE 流（W-19）”）。
 
 ## 事件 SSE 流（W-19）
 
@@ -317,6 +319,20 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   写 API 与备份返回 `503`（`code=server.degraded_readonly`），`/v1/readyz`
   返回 `503`（`detail` 含 `degraded_readonly`）；无快照时启动仍失败。
 
+## 在线数据库迁移（W-21）
+
+- **端点**：`POST /v1/db/migrate`（空 body；认证/传输与普通端点一致）按版本
+  顺序执行嵌入的前向迁移，单迁移事务提交，重复调用幂等（已是最新时
+  `applied_migrations=0`）；同一 SQLite 实例内并发调用串行化，跨进程仍依赖
+  SQLite 锁与 `busy_timeout`。迁移完成后再执行就绪探针，确认迁移完整且可写。
+- **成功响应**：`200`，`{"ok":true,"schema_version":N,"expected_schema_version":N,"migrations":N,"applied_migrations":N}`；
+  `migrations` 为嵌入迁移总数，`applied_migrations` 只统计本次新应用的迁移。
+- **错误**：未接线 `503 server.unavailable`；`degraded_readonly` 存储返回
+  `503 server.degraded_readonly`；checksum 不符/迁移或迁移后就绪校验失败返回
+  `500 db.migrate_failed`（`detail` 保留原因）。
+- **边界**：只支持前向迁移，不提供 down 迁移、迁移历史列表或迁移前自动备份
+  （建议先执行 `cakectl db backup`）；daemon 启动时仍会自动迁移到最新版本。
+
 ## cakectl CLI（W-14）
 
 `cakectl` 已接线 `docs/DESIGN.md §10.4` 的子命令：
@@ -337,7 +353,7 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 | `doctor` | 汇总 version/readyz/state/数据面能力/本地平台能力；readyz 非 200 退出 1，服务不可达退出 3 |
 | `db backup --to PATH` | POST `/v1/db/backup`（文件由服务端写出，0600，返回校验摘要） |
 | `db verify --file PATH` | POST `/v1/db/verify` 只读校验服务端主机上的备份文件 |
-| `db migrate` | 明确不支持在线迁移，退出 1 |
+| `db migrate` | POST `/v1/db/migrate` 在线幂等执行前向迁移并输出结果（W-21）；失败退出 1，`degraded_readonly`/不可达退出 3 |
 | `version` / `help` | 本地输出 |
 
 全局参数（可放在子命令前后）：`--socket PATH` 覆盖本地端点；`--server URL

@@ -12,7 +12,7 @@
 >   `cobalt_should_drop()`；
 > - RFC 8289（CoDel）、RFC 8290（FQ-CoDel）与 CoDel 原论文。
 >
-> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-20 实现以本文的接口、不变量
+> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-21 实现以本文的接口、不变量
 > 与验收口径为准。若实现时发现与 tun-cake / fwdstack 的真实语义冲突，以源码
 > 语义为准，并在进度中提出修订，不得静默改变契约。
 
@@ -930,7 +930,13 @@ CREATE INDEX events_ts_idx ON events(ts_ms);
 **迁移策略**：`embed.FS` + `schema_migrations`；只前向，不提供 down
 迁移。每个迁移在单事务内执行（SQLite 的 DDL 可事务化）。CI 从空库迁移到
 最新、从上一版本迁移到最新、重复执行幂等。迁移文件 checksum 不符时拒绝
-启动（防止手改）。
+启动（防止手改）。W-21 起 daemon 启动仍自动迁移，同时提供
+`POST /v1/db/migrate` 与 `cakectl db migrate` 按需执行同一套前向迁移：
+进程内串行化，重复调用幂等（只统计本次新应用的迁移），返回
+`schema_version/expected_schema_version/migrations/applied_migrations`，
+迁移后执行就绪探针确认完整/可写；失败返回 `500 db.migrate_failed`，
+只读降级返回 `503 server.degraded_readonly`；不提供 down 迁移，也不在迁移
+前自动备份。
 
 **保留策略**（默认，可由运行时配置 `retention` 覆盖，0=使用内置默认）：
 
@@ -1909,6 +1915,8 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
 | GET | `/v1/events` | 最近事件（`?limit=` 默认 100/上限 1000）；`?stream=1` 或 `Accept: text/event-stream` 为 SSE 实时流（W-19） |
 | GET | `/v1/audit` | 审计（分页/过滤） |
 | POST | `/v1/db/backup` | 备份（本机管理员） |
+| POST | `/v1/db/verify` | 只读校验已有备份（`422 backup.invalid`） |
+| POST | `/v1/db/migrate` | 在线幂等执行嵌入的前向迁移（W-21） |
 | POST | `/v1/dataplanes/{name}/reconnect` | 重连数据面 |
 | POST | `/v1/dataplanes/{name}/restart` | 显式重启（需确认 token） |
 
@@ -1997,6 +2005,10 @@ cakectl db backup --to /var/backups/cake-control.db
 cakectl db verify --file /var/backups/cake-control.db
 cakectl db migrate
 ```
+
+`cakectl db migrate`（W-21）调用 `POST /v1/db/migrate` 并输出服务端 JSON；
+服务端 `degraded_readonly` 或不可达映射为退出 3，其余迁移/校验失败退出 1，
+不接受额外位置参数（退出 2）。
 
 退出码：0 成功；1 校验/应用失败；2 用法错误；3 数据面不可用（可重试）；
 4 需要重启。
@@ -2162,6 +2174,15 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > daemon 真实 TCP token 热重载。未实现 CRL/OCSP、按路径 RBAC；已建立 TLS
 > 连接不强制断开；Windows/Android 未接入运行期重载信号入口。详见
 > [W-20 验收记录](acceptance/w20-reload.md)。
+>
+> **W-21 在线数据库迁移（2026-12-19）**：`POST /v1/db/migrate` 与
+> `cakectl db migrate` 可在线幂等执行嵌入的前向迁移，返回
+> `schema_version/expected_schema_version/migrations/applied_migrations`；
+> 迁移后执行就绪探针确认 schema 完整且可写。SQLite 通过可选
+> `MigrationReporter` 返回精确计数并串行化进程内并发调用，其他 Store 回退
+> 到 `Migrate`。已覆盖空库/重复/并发迁移、checksum 篡改、就绪校验失败、
+> 只读降级/未接线/迁移失败错误与 CLI 退出码。仅支持前向迁移，不提供 down，
+> 不自动备份。详见 [W-21 验收记录](acceptance/w21-migrate.md)。
 
 ### 12.1 测试金字塔
 
@@ -2444,6 +2465,7 @@ W-02 验收自检：
 | W-18 | 远程 mTLS、客户端证书 ACL、CLI HTTPS、重载保护 | §10.1, §10.5, §12 | 证书链/ACL/Bearer 组合与拒绝分支确定性验证；不伪造 G1 |
 | W-19 | 事件 SSE 实时流、cakectl events --follow | §10.2, §10.4, §12 | 回放顺序/实时事件/心跳/拒绝分支与 CLI SSE 确定性验证；不伪造 G1 |
 | W-20 | TCP/mTLS 传输凭证 SIGHUP 原子热轮换 | §10.1, §10.5, §12 | token/TLS 证书/CA/ACL 轮换、失败保持旧凭证、结构性变更拒绝确定性验证；不伪造 G1 |
+| W-21 | 在线数据库迁移端点与 `cakectl db migrate` | §5.2, §10.2, §10.4, §12 | 前向迁移幂等/并发串行化/checksum 拒绝/就绪与错误映射确定性验证；不伪造 G1 |
 
 ---
 
