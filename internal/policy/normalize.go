@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	apiv1 "github.com/medivhc/cake-control/api/v1"
+	"github.com/medivhc/cake-control/internal/rules"
 )
 
 // normalizeDocument applies the W-01 defaults without mutating the caller's
@@ -107,7 +108,13 @@ func normalizeMatch(m Match) Match {
 	if len(m.Domains) > 0 {
 		out.Domains = make([]string, len(m.Domains))
 		for i, d := range m.Domains {
-			out.Domains[i] = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+			// DESIGN §8.3：小写、IDNA ASCII、去尾点；非法值保留可诊断形式，
+			// 由 Validate 报 rule.domain。
+			if norm, err := rules.NormalizeDomain(d); err == nil {
+				out.Domains[i] = norm
+			} else {
+				out.Domains[i] = strings.TrimSuffix(strings.TrimSpace(d), ".")
+			}
 		}
 	}
 	if len(m.CIDRs) > 0 {
