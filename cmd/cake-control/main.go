@@ -143,9 +143,10 @@ type daemon struct {
 	opts    cliOptions
 	level   *slog.LevelVar
 
-	mu    sync.RWMutex
-	cfg   config.Config
-	ready chan struct{}
+	mu        sync.RWMutex
+	cfg       config.Config
+	transport *server.ReloadableTransport
+	ready     chan struct{}
 }
 
 func newDaemon(cfg config.Config, configPath string, opts cliOptions, level *slog.LevelVar) (*daemon, error) {
@@ -192,11 +193,16 @@ func (d *daemon) serve(ctx context.Context) error {
 	if err := d.ctrl.Start(ctx); err != nil {
 		return fmt.Errorf("cake-control: start controller: %w", err)
 	}
-	cfg := d.currentConfig()
-	ln, handler, err := server.Listen(cfg, d.ctrl.Handler(version.Version, version.Commit))
+	d.mu.Lock()
+	cfg := d.cfg
+	tr, err := server.ListenReloadable(cfg, d.ctrl.Handler(version.Version, version.Commit))
 	if err != nil {
+		d.mu.Unlock()
 		return err
 	}
+	d.transport = tr
+	d.mu.Unlock()
+	ln, handler := tr.Listener(), tr.Handler()
 	defer ln.Close()
 	if d.ready != nil {
 		close(d.ready)
@@ -233,8 +239,9 @@ func (d *daemon) serve(ctx context.Context) error {
 	}
 }
 
-// reload 响应 SIGHUP：只热更新 log_level；涉及 DB/端点/数据面或尚未接入
-// 动态生效的字段变更时显式拒绝并要求重启，避免伪造重载成功。
+// reload 响应 SIGHUP：热更新 log_level 与 TCP/mTLS 传输凭证（TLS 证书/
+// 客户端 CA/ACL/auth_token）；涉及 DB/端点/数据面或传输模式切换时显式拒绝
+// 并要求重启；校验或加载失败时保持现有生效配置不变。
 func (d *daemon) reload() error {
 	if d.cfgPath == "" {
 		return errors.New("cake-control: reload requires -config or a platform config file")
@@ -247,17 +254,27 @@ func (d *daemon) reload() error {
 		return err
 	}
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	cur := d.cfg
-	d.mu.Unlock()
 	if err := checkReloadable(cur, loaded); err != nil {
 		return err
 	}
-	d.mu.Lock()
+	credentialsChanged := cur.AuthToken != loaded.AuthToken ||
+		cur.TLSCertFile != loaded.TLSCertFile || cur.TLSKeyFile != loaded.TLSKeyFile ||
+		cur.TLSClientCAFile != loaded.TLSClientCAFile ||
+		!slices.Equal(cur.TLSAllowedClients, loaded.TLSAllowedClients)
+	if d.transport != nil {
+		if err := d.transport.Reload(loaded); err != nil {
+			return fmt.Errorf("cake-control: reload transport: %w", err)
+		}
+	}
 	d.cfg = loaded
-	d.mu.Unlock()
 	if cur.LogLevel != loaded.LogLevel {
 		setLogLevel(d.level, loaded.LogLevel)
 		slog.Info("runtime log level reloaded", "log_level", loaded.LogLevel)
+	}
+	if credentialsChanged {
+		slog.Info("runtime transport credentials reloaded", "tls", loaded.TLSConfigured(), "allowed_clients", len(loaded.TLSAllowedClients))
 	}
 	return nil
 }
@@ -267,13 +284,16 @@ func checkReloadable(cur, next config.Config) error {
 		cur.Listen != next.Listen || cur.DataplaneSocket != next.DataplaneSocket {
 		return errors.New("cake-control: db_path/socket/listen/dataplane_socket changes require restart")
 	}
-	if cur.AuthToken != next.AuthToken {
-		return errors.New("cake-control: auth_token changes require restart")
-	}
-	if cur.TLSCertFile != next.TLSCertFile || cur.TLSKeyFile != next.TLSKeyFile ||
+	tlsChanged := cur.TLSCertFile != next.TLSCertFile || cur.TLSKeyFile != next.TLSKeyFile ||
 		cur.TLSClientCAFile != next.TLSClientCAFile ||
-		!slices.Equal(cur.TLSAllowedClients, next.TLSAllowedClients) {
-		return errors.New("cake-control: tls changes require restart")
+		!slices.Equal(cur.TLSAllowedClients, next.TLSAllowedClients)
+	if cur.AuthToken != next.AuthToken || tlsChanged {
+		if strings.TrimSpace(cur.Listen) == "" || strings.TrimSpace(next.Listen) == "" {
+			return errors.New("cake-control: auth_token/tls changes require TCP listen; require restart")
+		}
+		if cur.TLSConfigured() != next.TLSConfigured() {
+			return errors.New("cake-control: switching TLS mode requires restart")
+		}
 	}
 	if cur.TickMS != next.TickMS || cur.ApplyTimeoutMS != next.ApplyTimeoutMS {
 		return errors.New("cake-control: tick_ms/apply_timeout_ms changes require restart")

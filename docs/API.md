@@ -1,4 +1,4 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
@@ -6,7 +6,7 @@ W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再
 `/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”；W-16 补齐
 `/v1/readyz` 联合健康检查，详见“健康检查（W-16）”；W-17 接入保留清理、
 备份校验端点与 `last_good.json` 只读降级，详见“数据生命周期（W-17）”；
-W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”。
+W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”；W-20 支持 TCP/mTLS 传输凭证 SIGHUP 原子热轮换，详见“传输凭证热轮换（W-20）”。
 
 ## 基础端点
 
@@ -201,15 +201,16 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   可覆盖对应字段。`tick_ms`/`apply_timeout_ms` 传入控制器后台循环与 apply
   超时；`require_dataplane`（默认 `true`）控制 `/v1/readyz` 是否要求至少一个
   数据面在线；`retention` 传入控制器保留清理任务（启动立即执行一次，之后每小时
-  分批清理，字段 0 使用默认 180/30/7/90 天）；`auth_token` 与全部 `tls_*`
-  字段变更在热重载时显式 require restart。
+  分批清理，字段 0 使用默认 180/30/7/90 天）；TCP/mTLS 模式下 `auth_token`
+  与全部 `tls_*` 字段可通过 SIGHUP 热轮换（见“传输凭证热轮换（W-20）”）。
 - **信号/服务生命周期**：
   - Linux：`SIGTERM/SIGINT` 优雅关闭（先停 HTTP server，再停后台循环、
     关闭数据面/DB）；`SIGHUP` 调用配置重载；`NOTIFY_SOCKET` 存在时在
     listener 就绪后发送 `READY=1`，重载发送 `RELOADING=1`/`READY=1`，
-    关闭发送 `STOPPING=1`。`SIGHUP` 仅热更新 `log_level`；DB/端点/数据面/
-    tick/retention/require_dataplane/auth_token/tls_* 变更显式返回
-    "require restart"，不伪造重载成功。
+    关闭发送 `STOPPING=1`。`SIGHUP` 热更新 `log_level` 与 TCP/mTLS 传输凭证
+    （`auth_token`/`tls_*`/`tls_allowed_clients`）；DB/端点/监听地址/传输模式/
+    数据面/tick/retention/require_dataplane 变更显式返回 "require restart"，
+    校验或加载失败时保持原生效配置，不伪造重载成功。
   - Windows：`svc.IsWindowsService()` 为真时通过 `svc.Run("cake-control", ...)`
     运行并响应 Stop/Shutdown；交互式控制台运行响应 `os.Interrupt`。
   - Android：`mobile.Start(dbPath)`/`mobile.Stop()` 提供嵌入式控制器
@@ -269,9 +270,35 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   `--server https://...`；用于 `http://` 或本地 `--socket` 返回用法错误（退出 2）。
   客户端不提供跳过服务端证书/主机名校验的开关。示例：
   `cakectl --server https://host:8443 --ca ca.pem --client-cert admin.crt --client-key admin.key state`。
-- **轮换/边界**：证书/ACL/`auth_token` 变更需重启（SIGHUP 拒绝）。在线
-  证书热轮换、CRL/OCSP、按路径/动作 RBAC 与多租户未实现；ACL 身份为该连接
-  的全局管理客户端身份。
+- **轮换/边界**：W-20 起证书/私钥/客户端 CA/ACL 与 `auth_token` 在
+  TCP/mTLS 模式下可通过 SIGHUP 在线热轮换（见下节）；CRL/OCSP、按路径/动作
+  RBAC 与多租户仍未实现；ACL 身份为握手时确认的连接级全局管理身份。
+
+## 传输凭证热轮换（W-20）
+
+- **可热轮换字段（TCP/mTLS 模式）**：`auth_token`、`tls_cert_file`、
+  `tls_key_file`、`tls_client_ca_file`、`tls_allowed_clients`（ACL 增删/重排）。
+  通过 Linux daemon `SIGHUP` 重新读取配置文件；若同时修改 `log_level` 也会
+  一并生效。本地 socket/named pipe 不受这些字段影响，本地模式配置它们仍返回
+  `require restart`。
+- **原子生效**：先完整校验 `Config.Validate` 并加载新证书/密钥/CA/ACL，
+  成功后一次性替换传输状态；任一步失败（文件缺失/不可解析、证书与私钥不
+  匹配、CA 无有效 PEM、ACL 为空等）返回错误，旧凭证/旧配置继续生效，不出现
+  半更新状态。
+- **生效时机**：明文 TCP 的 `auth_token` 与 mTLS 可选 Bearer 在后续每个
+  HTTP 请求按新值校验；服务端证书、客户端 CA 与 ACL 在后续新的 TLS 握手
+  生效。已建立的 TLS 连接/HTTP keep-alive 会话不会被强制断开，仍使用握手
+  时的客户端身份直至连接关闭；需要立即撤销所有旧会话时应重启服务或断开
+  连接。新握手拿到的服务端证书为轮换后证书。
+- **仍需重启**：`listen`/`socket`/`db_path`/`dataplane_socket` 等端点或连接
+  参数变更；明文 TCP 与 mTLS 之间切换传输模式；`tick_ms`/`apply_timeout_ms`/
+  `require_dataplane`/`retention` 变更；本地模式修改 `auth_token` 或 `tls_*`。
+  这些变更由 `checkReloadable` 显式返回 `require restart`，不伪造成功。
+- **平台边界**：运行期重载入口当前为 Linux daemon 的 `SIGHUP`；Windows
+  Service / Android 嵌入式路径共享 `server.ReloadableTransport` 的 Go 代码
+  但未接入各自的重载信号/控制入口，运行期修改仍需重启。未实现 CRL/OCSP
+  即时吊销、跨进程/多实例广播或按路径 RBAC；证书文件权限/外部原子替换由
+  运维负责。
 
 ## 数据生命周期（W-17）
 

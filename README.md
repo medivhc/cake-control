@@ -3,17 +3,18 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-19 事件 SSE 实时流与 `cakectl events --follow`**。在 W-18
-远程 mTLS 基础上，补齐控制面事件流：`GET /v1/events?stream=1`（或
-`Accept: text/event-stream`）先按时间正序回放最近持久化事件（默认 100、
-上限 1000），随后推送进程内事件总线实时事件，每 15s 发送注释心跳；
-`cakectl events --follow` 通过相同本地 socket/TCP/mTLS 传输持续读取并逐行
-输出事件 JSON。总覆盖率 76.29%（门槛 75%）。真实平台 FlowOwner、DNS
-代理、`wintun`/Android `FromFD`、Windows pipe deadline 仍未实现；证书热轮换/
-CRL/OCSP 与按路径 RBAC 未实现；`fwdstack` 包转发未组装、`tun-cake` control
-socket 协议不兼容，G1 真实流量 e2e 继续诚实标记 blocked（不伪造全绿）。
-设计基线见 [docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
+当前状态：**W-20 TCP/mTLS 传输凭证在线热轮换**。在 W-19 事件 SSE 基础上，
+补齐控制面传输凭证的 SIGHUP 原子热重载：TCP/mTLS 模式的 `auth_token`、
+`tls_cert_file`、`tls_key_file`、`tls_client_ca_file`、`tls_allowed_clients`
+可在线轮换而无需重启（新 TLS 握手/后续请求生效），校验或加载失败时保留
+原凭证；监听地址/传输模式切换等结构性变更仍显式 require restart。总覆盖率
+76.30%（门槛 75%）。真实平台 FlowOwner、DNS 代理、`wintun`/Android
+`FromFD`、Windows pipe deadline 仍未实现；CRL/OCSP、按路径 RBAC 未实现；
+`fwdstack` 包转发未组装、`tun-cake` control socket 协议不兼容，G1 真实流量
+e2e 继续诚实标记 blocked（不伪造全绿）。设计基线见
+[docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
 [docs/PLATFORMS.md](docs/PLATFORMS.md)、
+[W-20 验收记录](docs/acceptance/w20-reload.md)、
 [W-19 验收记录](docs/acceptance/w19-sse.md)、
 [W-18 验收记录](docs/acceptance/w18-mtls.md)、
 [W-17 验收记录](docs/acceptance/w17-lifecycle.md)、
@@ -82,8 +83,10 @@ go run ./cmd/cakectl --server https://control.example:8443 \
 go run ./cmd/cakectl version
 ```
 
-退出码：`0` 成功；`1` 校验/应用失败；`2` 用法错误；`3` 数据面/服务不可用；
-`4` 需要重启。在线 `db migrate` 当前返回明确错误。
+修改 `config.yaml` 中的 `auth_token`/`tls_*`/`tls_allowed_clients` 后，向
+Linux daemon 发送 `SIGHUP` 即可原子热轮换传输凭证（无需重启）；`listen`、
+传输模式、DB/端点等结构性字段变更仍需重启。
+
 
 ## 模块
 
@@ -113,6 +116,7 @@ go run ./cmd/cakectl version
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
 - [HTTP API 与 CLI](docs/API.md)
+- [W-20 传输凭证热轮换验收记录](docs/acceptance/w20-reload.md)
 - [W-19 事件 SSE 实时流验收记录](docs/acceptance/w19-sse.md)
 - [W-18 远程 mTLS 验收记录](docs/acceptance/w18-mtls.md)
 - [W-17 数据生命周期/fail-static 验收记录](docs/acceptance/w17-lifecycle.md)
