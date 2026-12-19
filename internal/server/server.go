@@ -153,6 +153,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/audit", s.handleAudit)
 	s.mux.HandleFunc("POST /v1/db/backup", s.handleBackup)
 	s.mux.HandleFunc("POST /v1/db/verify", s.handleVerifyBackup)
+	s.mux.HandleFunc("POST /v1/db/migrate", s.handleMigrate)
 	s.mux.HandleFunc("POST /v1/dataplanes/{name}/reconnect", s.handleReconnect)
 	s.mux.HandleFunc("POST /v1/dataplanes/{name}/restart", s.handleRestart)
 }
