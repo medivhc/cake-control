@@ -21,3 +21,11 @@ var problemRevoked = apiv1.Problem{
 	Code:   "auth.client_revoked",
 	Detail: "client certificate is revoked or not covered by the configured CRL",
 }
+
+var problemForbidden = apiv1.Problem{
+	Type:   "https://cake-control.local/errors/rbac-forbidden",
+	Title:  "forbidden",
+	Status: http.StatusForbidden,
+	Code:   "auth.rbac_forbidden",
+	Detail: "client identity is not allowed to perform this action on this path",
+}

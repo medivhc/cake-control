@@ -140,3 +140,19 @@ go run ./cmd/cakectl version
 
 每个 W-xx 一个分支 `wNN-<slug>`，只推自己的分支；合并由协调者验收后 squash。
 提交带 `W-xx` 前缀；汇报格式 `【进度】<worker> · W-xx · 时间 · 状态`。
+
+## W-24 mTLS 按路径/方法 RBAC（追加）
+
+- 在 W-18 客户端证书 ACL 与 W-23 CRL 基础上新增可选 `tls_rbac` 配置：为
+  `tls_allowed_clients` 中的每个 mTLS 身份声明允许的 HTTP 方法与路径
+  （精确路径或 `/*` 前缀，方法支持 `*`）；未配置时保持 ACL 全局管理权限。
+- 规则在 Bearer（若启用）与 CRL 复查之后、业务 handler 之前按请求检查，
+  客户端未知或方法/路径未授予时返回 `403` RFC 7807
+  `type=https://cake-control.local/errors/rbac-forbidden`、
+  `code=auth.rbac_forbidden`；路径先做 `path.Clean` 规范化。
+- `tls_rbac` 纳入 Linux daemon `SIGHUP` 原子热轮换：校验或编译失败保留旧
+  规则，成功切换后已建立 keep-alive 连接的下一个请求即按新规则复查。
+- 仍未实现：OCSP、按路径 RBAC 以外的多租户隔离、真实平台 FlowOwner、
+  DNS 代理、`wintun`/Android `FromFD`、Windows pipe deadline；G1 真实流量
+  e2e 仍诚实标记 blocked。
+- 验收记录：[W-24 mTLS 按路径/方法 RBAC](docs/acceptance/w24-rbac.md)。

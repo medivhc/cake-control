@@ -448,3 +448,44 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 | 2 | 用法错误 |
 | 3 | 数据面不可用（可重试） |
 | 4 | 需要重启 |
+
+## 按路径/方法 RBAC（W-24）
+
+- **配置字段**：`tls_rbac`（YAML/JSON 数组），仅在 mTLS 模式可用，格式为
+  `{client, methods, paths}`：
+  - `client` 必须出现在 `tls_allowed_clients` 中，且每个 ACL 身份必须恰好有
+    一条规则（不提供隐式放行）；
+  - `methods` 非空，取合法 HTTP 方法 token 或 `*`（大小写不敏感，归一为
+    大写）；
+  - `paths` 非空，必须以 `/` 开头且不得包含查询串/片段；支持精确路径、
+    以 `/*` 结尾的前缀（匹配 `<prefix>/...`，不含 `<prefix>` 本身的精确
+    请求）以及全匹配 `*`/`/*`；
+  - 配置校验失败或未配置 mTLS 时拒绝启动/重载，错误信息指出具体条目。
+- **身份判定**：与 W-18 ACL 一致，先取客户端叶证书 `Subject.CommonName`，
+  再按 DNS SAN 顺序取第一个命中 `tls_allowed_clients` 的名字；未知身份默认
+  拒绝。
+- **请求检查**：mTLS 传输在 Bearer token（若配置）与 W-23 CRL 请求级复查
+  之后、业务 handler 之前运行 RBAC 中间件。请求路径先按 `path.Clean`
+  规范化后匹配，避免 `..`/重复斜杠绕过；方法或路径未授权返回 `403`
+  RFC 7807：
+
+```json
+{
+  "type": "https://cake-control.local/errors/rbac-forbidden",
+  "title": "forbidden",
+  "status": 403,
+  "code": "auth.rbac_forbidden",
+  "detail": "client identity is not allowed to perform this action on this path",
+  "instance": "/v1/state"
+}
+```
+
+- **兼容性**：未配置 `tls_rbac` 时 `tls_allowed_clients` 中的 mTLS 客户端
+  仍可访问全部路由，与 W-18 行为一致；配置后仅规则显式授权的方法/路径可达，
+  被拒绝请求不会进入业务 handler。
+- **热轮换**：`tls_rbac` 参与 W-20 传输凭证 `SIGHUP` 重载判定，按新规则
+  完整校验并编译后与证书/CA/CRL/ACL 原子切换；重载失败保持旧规则生效。
+  规则切换对已建立 keep-alive 连接的下一个 HTTP 请求生效；本地模式修改
+  `tls_rbac` 仍返回 `require restart`。
+- **边界**：不提供租户级数据隔离、按数据库行的权限、动态策略存储、反向
+  代理后的路径重写识别或按路径 RBAC 之外的新认证方式；OCSP 仍未实现。

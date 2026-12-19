@@ -200,3 +200,20 @@ WantedBy=multi-user.target
 - **run-time 验证**：本环境为 Linux/amd64，只完成了交叉构建与 Linux
   单测/竞态测试；Windows Service/named pipe、Android AAR/VpnService 与
   systemd 实际启动需在对应 runner/真机验证。
+
+## W-24 按路径/方法 RBAC 平台说明（追加）
+
+- **通用能力**：`tls_rbac` 由纯 Go 的 `internal/config` 与
+  `internal/server` 实现，随 Linux/Windows/Android 交叉构建共享；mTLS 传输
+  在认证/CRL 复查后按客户端身份校验 HTTP 方法与规范化路径，拒绝返回
+  `403 auth.rbac_forbidden`（RFC 7807）。未配置规则时保持 W-18 全局 ACL
+  行为。
+- **热轮换**：Linux daemon 的 `SIGHUP` 可原子更新 `tls_rbac`，失败保留旧
+  规则；成功切换后现有 keep-alive 连接下一请求即生效。Windows Service 与
+  Android 嵌入式入口仍未接入各自的重载信号/控制入口，运行期修改规则仍需
+  重启。`listen`/传输模式/本地 socket 等结构性变更仍需重启。
+- **未改变的平台边界**：真实 FlowOwner、DNS 代理、`wintun`/Android
+  `FromFD`、Windows pipe deadline、OCSP 查询与多租户隔离仍未实现；G1 真实
+  流量 e2e 继续如实 `blocked`（退出码 2）。W-24 仅完成 Linux loopback
+  mTLS 真实握手/现有连接测试与四目标交叉构建，未做 Windows/Android 真机
+  RBAC 冒烟。
