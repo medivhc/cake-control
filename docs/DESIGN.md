@@ -12,7 +12,7 @@
 >   `cobalt_should_drop()`；
 > - RFC 8289（CoDel）、RFC 8290（FQ-CoDel）与 CoDel 原论文。
 >
-> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-15 实现以本文的接口、不变量
+> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-16 实现以本文的接口、不变量
 > 与验收口径为准。若实现时发现与 tun-cake / fwdstack 的真实语义冲突，以源码
 > 语义为准，并在进度中提出修订，不得静默改变契约。
 
@@ -2023,11 +2023,23 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 `/v1/readyz` 检查：DB 可写、迁移完成、active policy 可编译、至少一个
 数据面在线（可配置为不要求）、autorate 无连续失败。`cakectl doctor` 输出：
 
-> **W-15 边界**：当前 `/v1/readyz` 只判定 reconciler 已接线且状态为
-> `applied`（否则 `503 server.not_ready`，`detail` 带 state/applied）；
-> DB 可写、迁移完成、active policy 可重新编译、数据面在线与 autorate 连续
-> 失败的联合检查尚未实现。DB 损坏/迁移失败在 `control.New` 启动路径显式
-> 报错而不是返回 ready。它不会被伪装成完整健康检查。
+> **W-16 实现（2026-12-19）**：`/v1/readyz` 已落地上述联合检查，任一失败
+> 返回既有的 `503 server.not_ready`（`instance=/v1/readyz`，`detail` 给出
+> 首个失败原因），全部通过返回 `200 {"status":"ready"}`：
+> 1) reconciler 已接线且状态为 `applied`（pending/degraded/failed/
+>    pending_restart 均 503）；
+> 2) SQLite 可选就绪探针 `CheckReady` 读取迁移版本与 checksum，确认嵌入迁移
+>    全部登记且一致，再用 `BEGIN IMMEDIATE` 对 `active_state` 执行无副作用
+>    UPDATE 后 ROLLBACK 验证可写（不落地任何数据）；只读/已关闭 DB 失败；
+> 3) active policy 存在且可按当前数据面能力重新编译，无 error 诊断；
+> 4) `require_dataplane=true`（配置默认值）时 registry 非空且至少一个数据面
+>    `Snapshot` 成功且未报告 `unavailable`；显式 `false` 时跳过本项（变更需
+>    重启）；
+> 5) `autorate.Controller` 无任何链路存在连续 apply 失败或 fail-safe 关闭。
+>
+> `store.ReadyChecker` 是可选接口，不改变既有 `store.Store` 接口与替身；
+> 不支持探针的 store 明确返回 503。DB 损坏/迁移失败在 `control.New` 启动
+> 路径仍显式报错；`last_good.json` fail-static 尚未实现。
 
 ```
 [ok]   db: /var/lib/cake-control/state.db (wal, schema=3, size=1.2MiB)
@@ -2071,8 +2083,14 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > not assembled，且 `tun-cake` 1.2.0 自带 control socket 是 status/flows
 > 查询协议而非 cake-control admin JSON-line 协议，因此 G1 限速/autorate/
 > 分流/热更新/故障恢复流量断言当前显式 `blocked`（退出码 2），不伪造全绿。
-> 覆盖率门槛为非回归下限（总覆盖率 72%、`internal/telemetry` 85%），
-> “核心包 ≥85%”仍是阶段目标而非已全部达成；逐包结果见
+> **W-16 覆盖加固（2026-12-19）**：新增 `/v1/readyz` 各失败分支与
+> `store.CheckReady`（迁移缺失/checksum/额外版本/只读/关闭/无副作用）的
+> 确定性测试，并补强 clock/event/pipe/platform/tuncake inproc 单测；
+> 覆盖率门槛从 W-15 的 72% 收紧为总覆盖率 **75%**、`internal/telemetry` 85%
+> （当前总覆盖率 75.45%）。“核心包 ≥85%”仍是阶段目标而非已全部达成；
+> G1 真实流量仍因上游 `fwdstack` 未组装转发与 `tun-cake` admin 协议不兼容
+> 而 `blocked`（退出码 2）。逐包结果见
+> [W-16 验收记录](acceptance/w16-readyz.md) 与
 > [W-15 验收记录](acceptance/w15-e2e.md)。
 
 ### 12.1 测试金字塔
@@ -2351,6 +2369,7 @@ W-02 验收自检：
 | W-13 | app/domain/CIDR 规则、FlowOwner、DNS observer | §8 | 规则全序/冲突；平台降级；mark→tin 命中 |
 | W-14 | Linux/Windows/Android 适配、路径/权限/服务 | §9 | 三平台构建；Windows 服务冒烟；Android AAR |
 | W-15 | e2e、故障注入、性能、CI | §10, §11, §12 | G1 场景全绿；指标门槛 |
+| W-16 | readyz 联合健康、覆盖率加固、诚实 G1 边界 | §10, §11.2, §12 | 联合检查失败分支确定性验证；门槛收紧不伪报 G1 |
 
 ---
 

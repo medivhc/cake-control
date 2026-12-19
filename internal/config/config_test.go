@@ -98,3 +98,32 @@ func TestValidateRejectsUnsafeOrInvalidRuntimeConfig(t *testing.T) {
 		t.Fatalf("valid localhost TCP config: %v", err)
 	}
 }
+
+func TestRequireDataPlaneDefaultAndExplicitDisable(t *testing.T) {
+	if !Default().RequireDataPlane {
+		t.Fatal("require_dataplane must default true")
+	}
+	dir := t.TempDir()
+	off := filepath.Join(dir, "off.yaml")
+	if err := os.WriteFile(off, []byte("db_path: /tmp/off.db\nrequire_dataplane: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RequireDataPlane {
+		t.Fatalf("explicit false not honoured: %+v", cfg)
+	}
+	on := filepath.Join(dir, "on.json")
+	if err := os.WriteFile(on, []byte(`{"db_path":"/tmp/on.db"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.RequireDataPlane {
+		t.Fatalf("omitted require_dataplane lost default: %+v", cfg)
+	}
+}

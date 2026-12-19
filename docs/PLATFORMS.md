@@ -1,12 +1,15 @@
-# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性）
+# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性 + W-16 健康检查）
 
 状态：W-14 已交付**控制面侧**平台集成：daemon/CLI 接线、本地认证、服务
 生命周期、配置加载与交叉构建；W-15 补齐 telemetry、Prometheus 指标、
-覆盖率门槛、CI 矩阵与诚实报 blocked/skipped 的 Linux netns/TUN e2e。
+覆盖率门槛、CI 矩阵与诚实报 blocked/skipped 的 Linux netns/TUN e2e；W-16
+补齐 `/v1/readyz` 联合健康检查（含 SQLite 迁移/可写、策略重编译、数据面
+在线与 autorate 失败探测）并收紧覆盖率门槛。
 **真实数据面平台适配与上游 G1 流量场景仍未实现/验证**（见下方
 “未实现/未验证”）。设计能力矩阵以 [DESIGN.md §9](DESIGN.md#9-平台集成w-14)
-为准，验收记录见 [acceptance/w14-platform.md](acceptance/w14-platform.md)
-与 [acceptance/w15-e2e.md](acceptance/w15-e2e.md)。
+为准，验收记录见 [acceptance/w14-platform.md](acceptance/w14-platform.md)、
+[acceptance/w15-e2e.md](acceptance/w15-e2e.md) 与
+[acceptance/w16-readyz.md](acceptance/w16-readyz.md)。
 
 ## 构建矩阵
 
@@ -72,7 +75,8 @@ WantedBy=multi-user.target
 
 `NOTIFY_SOCKET` 存在时，daemon 在控制端点 listener 就绪后发送 `READY=1`，
 `SIGHUP` 发送 `RELOADING=1`/`READY=1`，关闭前发送 `STOPPING=1`。
-`SIGHUP` 只热更新 `log_level`；其他运行时字段变更显式报错要求重启。
+`SIGHUP` 只热更新 `log_level`；其他运行时字段（含 `require_dataplane`）变更
+显式报错要求重启。
 
 ### Windows Service/named pipe 说明
 
@@ -107,8 +111,9 @@ WantedBy=multi-user.target
   非 cake-control `hello/describe/apply/snapshot` admin JSON-line 协议，因此
   G1 限速/autorate/分流/热更新/故障恢复流量检查显式 `blocked`；脚本仍会
   执行并通过可运行的环境/控制面冒烟，但整体退出 2，不伪报全绿。
-- `scripts/coverage-gate.sh`：运行全量测试并输出逐包覆盖率；非回归门槛为
-  总覆盖率 ≥72% 且 `internal/telemetry` ≥85%（核心包 ≥85% 仍是阶段目标）。
+- `scripts/coverage-gate.sh`：运行全量测试并输出逐包覆盖率；W-16 起非回归
+  门槛收紧为总覆盖率 ≥75% 且 `internal/telemetry` ≥85%（当前总覆盖率
+  75.45%；核心包 ≥85% 仍是阶段目标）。
 - `.github/workflows/ci.yml`：`test`（gofmt/vet/覆盖率门槛/race/smoke）、
   `e2e-netns`（`sudo` 执行、归档报告，blocked/skipped 以 notice 标注但不
   失败，failed 失败）、`cross-build`（linux/amd64、linux/arm64、
@@ -136,10 +141,9 @@ WantedBy=multi-user.target
   限速/autorate/分流/热更新/故障恢复真实流量断言尚未运行；当前只验证
   netns/veth/TUN 准备、真实 `tun-cake` 启动与 status、真实
   `cake-control` 控制面/指标冒烟。
-- **readyz 联合健康**：仅检查 reconciler `applied`，未联合检查 DB 可写、
-  迁移、active policy 重编译、数据面在线与 autorate 连续失败。
-- **覆盖率目标**：当前总覆盖率约 73%，仅总覆盖率 72% 与 telemetry 85% 为
-  CI 门槛；多个核心包（server/store/platform/tuncake 等）仍低于 85%。
+- **覆盖率目标**：当前总覆盖率约 75.45%，W-16 起 CI 门槛为总覆盖率 75%
+  与 telemetry 85%；多个核心包（server/store/platform/tuncake 等）仍低于
+  85%，未用排除文件或虚高阈值伪报达标。
 - **run-time 验证**：本环境为 Linux/amd64，只完成了交叉构建与 Linux
   单测/竞态测试；Windows Service/named pipe、Android AAR/VpnService 与
   systemd 实际启动需在对应 runner/真机验证。

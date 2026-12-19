@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -146,24 +147,127 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
-func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+// autorateFailureReporter 是 control.Controller 的可选 autorate 健康探针。
+type autorateFailureReporter interface {
+	AutorateConsecutiveFailures() map[string]int
+}
+
+func (s *Server) readyProblem(w http.ResponseWriter, detail string) {
+	writeProblem(w, http.StatusServiceUnavailable, apiv1.Problem{
+		Type: "https://cake-control.local/errors/not-ready", Title: "not ready",
+		Status: http.StatusServiceUnavailable, Code: "server.not_ready",
+		Detail: detail, Instance: "/v1/readyz",
+	})
+}
+
+// handleReadyz 执行 DESIGN §11.2 的联合健康检查：reconcile applied、DB 可写、
+// 迁移完整、active policy 可重新编译、至少一个数据面在线（可配置关闭）以及
+// autorate 无连续 apply 失败。返回 503 时 detail 列出第一个失败原因。
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Reconcile == nil {
-		writeProblem(w, http.StatusServiceUnavailable, apiv1.Problem{
-			Type: "https://cake-control.local/errors/not-ready", Title: "not ready",
-			Status: http.StatusServiceUnavailable, Code: "server.not_ready",
-			Detail: "reconciler 尚未接入", Instance: "/v1/readyz",
-		})
+		s.readyProblem(w, "reconciler 尚未接入")
 		return
 	}
 	st := s.deps.Reconcile.Status()
 	if st.State != store.StatusApplied {
-		writeProblem(w, http.StatusServiceUnavailable, apiv1.Problem{
-			Type: "https://cake-control.local/errors/not-ready", Title: "not ready",
-			Status: http.StatusServiceUnavailable, Code: "server.not_ready",
-			Detail:   fmt.Sprintf("state=%s applied=%d", st.State, st.AppliedGeneration),
-			Instance: "/v1/readyz",
-		})
+		s.readyProblem(w, fmt.Sprintf("state=%s applied=%d", st.State, st.AppliedGeneration))
 		return
+	}
+	if s.deps.Store == nil {
+		s.readyProblem(w, "store is not wired")
+		return
+	}
+	checker, ok := s.deps.Store.(store.ReadyChecker)
+	if !ok {
+		s.readyProblem(w, "store 不支持就绪探测")
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	readiness, err := checker.CheckReady(checkCtx)
+	cancel()
+	if err != nil {
+		s.readyProblem(w, fmt.Sprintf("db not ready: %v", err))
+		return
+	}
+	if !readiness.Migrated || !readiness.Writable {
+		s.readyProblem(w, fmt.Sprintf("db not ready: writable=%t migrated=%t schema=%d/%d",
+			readiness.Writable, readiness.Migrated, readiness.SchemaVersion, readiness.ExpectedSchemaVersion))
+		return
+	}
+
+	active, err := s.deps.Store.Active(r.Context())
+	if err != nil {
+		s.readyProblem(w, fmt.Sprintf("active policy unavailable: %v", err))
+		return
+	}
+	if active.PolicyID == "" || active.Revision <= 0 {
+		s.readyProblem(w, "active policy missing")
+		return
+	}
+	doc, err := s.deps.Store.GetRevision(r.Context(), active.PolicyID, active.Revision)
+	if err != nil {
+		s.readyProblem(w, fmt.Sprintf("active policy unreadable: %v", err))
+		return
+	}
+	_, diags := policy.Compile(doc, s.compileCapabilities(r.Context()))
+	for _, d := range diags {
+		if d.Severity == "error" {
+			s.readyProblem(w, fmt.Sprintf("active policy compile failed: %s: %s (revision %d)",
+				d.Code, d.Message, active.Revision))
+			return
+		}
+	}
+
+	if s.cfg.RequireDataPlane {
+		if s.deps.Registry == nil {
+			s.readyProblem(w, "dataplane registry is not wired")
+			return
+		}
+		planes := s.deps.Registry.List()
+		if len(planes) == 0 {
+			s.readyProblem(w, "no dataplane registered")
+			return
+		}
+		online := 0
+		nerrs := make([]string, 0, len(planes))
+		for _, dp := range planes {
+			snapCtx, cancel := context.WithTimeout(r.Context(), time.Second)
+			snap, snapErr := dp.Snapshot(snapCtx)
+			cancel()
+			if snapErr == nil && snap.Health != dataplane.HealthUnavailable {
+				online++
+				continue
+			}
+			reason := string(snap.Health)
+			if snapErr != nil {
+				reason = snapErr.Error()
+			} else if reason == "" {
+				reason = "no health reported"
+			}
+			nerrs = append(nerrs, dp.Name()+": "+reason)
+		}
+		if online == 0 {
+			sort.Strings(nerrs)
+			s.readyProblem(w, "no dataplane online: "+strings.Join(nerrs, "; "))
+			return
+		}
+	}
+
+	if reporter, ok := s.deps.Autorate.(autorateFailureReporter); ok {
+		failures := reporter.AutorateConsecutiveFailures()
+		if len(failures) > 0 {
+			links := make([]string, 0, len(failures))
+			for link := range failures {
+				links = append(links, link)
+			}
+			sort.Strings(links)
+			parts := make([]string, 0, len(links))
+			for _, link := range links {
+				parts = append(parts, fmt.Sprintf("%s=%d", link, failures[link]))
+			}
+			s.readyProblem(w, "autorate consecutive apply failures: "+strings.Join(parts, ", "))
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
 }
