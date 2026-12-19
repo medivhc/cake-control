@@ -61,6 +61,20 @@ func (s *SQLite) SaveRevision(ctx context.Context, doc policy.Document, actor st
 			next, now.UnixMilli(), doc.ID); err != nil {
 			return fmt.Errorf("update latest revision: %w", err)
 		}
+		for _, l := range doc.Links {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO links
+				(id, name, role, direction, platform, iface, mtu, overhead, mpu,
+				 enabled, created_at_ms, updated_at_ms)
+				VALUES(?,?,?,?,?,?,?,?,?,1,?,?)
+				ON CONFLICT(id) DO UPDATE SET
+				 name=excluded.name, direction=excluded.direction,
+				 overhead=excluded.overhead, mpu=excluded.mpu,
+				 enabled=1, updated_at_ms=excluded.updated_at_ms`,
+				l.Link, l.Link, "logical", string(l.Direction), "unknown", "", 1500,
+				l.Shaper.Overhead, l.Shaper.MPU, now.UnixMilli(), now.UnixMilli()); err != nil {
+				return fmt.Errorf("upsert link %q: %w", l.Link, err)
+			}
+		}
 		if err := insertRuleIndex(ctx, tx, doc, next); err != nil {
 			return err
 		}

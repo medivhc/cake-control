@@ -15,6 +15,7 @@ import (
 
 	apiv1 "github.com/medivhc/cake-control/api/v1"
 	"github.com/medivhc/cake-control/dataplane"
+	"github.com/medivhc/cake-control/internal/autorate"
 	"github.com/medivhc/cake-control/internal/config"
 	dpreg "github.com/medivhc/cake-control/internal/dataplane"
 	"github.com/medivhc/cake-control/internal/policy"
@@ -29,6 +30,12 @@ type Activator interface {
 	RollbackPolicy(ctx context.Context, id string) (apiv1.ApplyResult, error)
 }
 
+// AutorateSetter 是可选的控制面 autorate 切换接口（由 control.Controller 实现）。
+// 单独拆出接口以保持现有 Activator 测试替身兼容。
+type AutorateSetter interface {
+	SetAutorate(link, mode string) error
+}
+
 // Deps 是 server 的最小依赖；nil 依赖返回 503 或明确的 409，而不是 panic/501。
 type Deps struct {
 	Version   string
@@ -38,6 +45,7 @@ type Deps struct {
 	Telemetry *telemetry.Collector
 	Registry  *dpreg.Registry
 	Activator Activator
+	Autorate  AutorateSetter
 }
 
 // Server 是控制面 HTTP 服务。
@@ -442,6 +450,27 @@ func (s *Server) handleRollbackPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, res)
 }
 
+// autorateView 是 GET /v1/autorate 的单链路响应项。
+// rtt_source=sojourn 明确表示当前延迟信号是 CAKE enqueue→dequeue 代理，
+// 不是端到端 TCP RTT（DESIGN §7.1）。
+type autorateView struct {
+	LinkID      string    `json:"link_id"`
+	Tin         int       `json:"tin"`
+	Mode        string    `json:"mode"`
+	State       string    `json:"state"`
+	RateBps     uint64    `json:"rate_bps"`
+	MinBps      uint64    `json:"min_bps"`
+	MaxBps      uint64    `json:"max_bps"`
+	PeakBps     uint64    `json:"peak_bps"`
+	BaseDelayNS int64     `json:"base_delay_ns"`
+	PeakDelayNS int64     `json:"peak_delay_ns"`
+	TargetNS    int64     `json:"target_ns"`
+	IntervalNS  int64     `json:"interval_ns"`
+	RTTSource   string    `json:"rtt_source"`
+	LastChange  time.Time `json:"last_change"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
 func (s *Server) handleAutorateList(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeProblem(w, http.StatusServiceUnavailable, unavailableProblem(r, "store is not wired"))
@@ -452,16 +481,75 @@ func (s *Server) handleAutorateList(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusInternalServerError, problemFor(r, err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"apiVersion": apiv1.APIVersion, "links": list})
+	views := make([]autorateView, 0, len(list))
+	for _, st := range list {
+		views = append(views, autorateView{
+			LinkID: st.LinkID, Tin: st.Tin, Mode: st.Mode, State: st.State,
+			RateBps: st.RateBps, MinBps: st.MinBps, MaxBps: st.MaxBps, PeakBps: st.PeakBps,
+			BaseDelayNS: st.BaseDelayNS, PeakDelayNS: st.PeakDelayNS,
+			TargetNS: st.TargetNS, IntervalNS: st.IntervalNS,
+			RTTSource: "sojourn", LastChange: st.LastChange, UpdatedAt: st.UpdatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"apiVersion": apiv1.APIVersion, "links": views, "rtt_source": "sojourn",
+	})
 }
 
 func (s *Server) handleAutorateSet(w http.ResponseWriter, r *http.Request) {
-	// 控制器闭环属于 W-12；这里明确拒绝而不是返回 501 或假成功。
-	writeProblem(w, http.StatusConflict, apiv1.Problem{
-		Type: "https://cake-control.local/errors/not-available", Title: "not available",
-		Status: http.StatusConflict, Code: "autorate.not_implemented",
-		Detail:   "autorate control loop lands in W-12; GET /v1/autorate exposes persisted state",
-		Instance: r.URL.Path,
+	if s.deps.Autorate == nil {
+		// 控制器未接线时明确拒绝，不返回 501 或假成功。
+		writeProblem(w, http.StatusConflict, apiv1.Problem{
+			Type: "https://cake-control.local/errors/not-available", Title: "not available",
+			Status: http.StatusConflict, Code: "autorate.not_implemented",
+			Detail:   "autorate controller is not wired; GET /v1/autorate exposes persisted state",
+			Instance: r.URL.Path,
+		})
+		return
+	}
+	link := r.PathValue("link")
+	body, err := readLimited(r)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, problemFor(r, err))
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeProblem(w, http.StatusBadRequest, problemFor(r, err))
+		return
+	}
+	switch req.Mode {
+	case "off", "cake-ingress", "codel", "hybrid":
+	default:
+		writeProblem(w, http.StatusBadRequest, apiv1.Problem{
+			Type: "https://cake-control.local/errors/invalid-request", Title: "invalid request",
+			Status: http.StatusBadRequest, Code: "autorate.invalid_mode",
+			Detail:   fmt.Sprintf("unknown mode %q; want off|cake-ingress|codel|hybrid", req.Mode),
+			Instance: r.URL.Path,
+		})
+		return
+	}
+	if err := s.deps.Autorate.SetAutorate(link, req.Mode); err != nil {
+		if errors.Is(err, autorate.ErrUnknownLink) {
+			writeProblem(w, http.StatusNotFound, apiv1.Problem{
+				Type: "https://cake-control.local/errors/not-found", Title: "not found",
+				Status: http.StatusNotFound, Code: "autorate.unknown_link",
+				Detail: err.Error(), Instance: r.URL.Path,
+			})
+			return
+		}
+		writeProblem(w, http.StatusInternalServerError, apiv1.Problem{
+			Type: "https://cake-control.local/errors/autorate-set-failed", Title: "autorate set failed",
+			Status: http.StatusInternalServerError, Code: "autorate.set_failed",
+			Detail: err.Error(), Instance: r.URL.Path,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"apiVersion": apiv1.APIVersion, "link": link, "mode": req.Mode,
+		"rtt_source": "sojourn",
 	})
 }
 

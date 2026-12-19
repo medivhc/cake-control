@@ -101,6 +101,11 @@ type LinkStats struct {
 	Drops        uint64 `json:"drops"`
 	ECNMarks     uint64 `json:"ecn_marks"`
 	BacklogBytes uint64 `json:"backlog_bytes"`
+	// W-12：CAKE sojourn 代理（enqueue→dequeue，非端到端 RTT），单位 ns。
+	// 旧数据面缺失时为零，控制面按无 RTT 样本处理并进入 fallback。
+	BaseDelayNS int64 `json:"base_delay_ns,omitempty"`
+	PeakDelayNS int64 `json:"peak_delay_ns,omitempty"`
+	AvgDelayNS  int64 `json:"avg_delay_ns,omitempty"`
 }
 
 // TinStats 是 per-tin 累计计数。
