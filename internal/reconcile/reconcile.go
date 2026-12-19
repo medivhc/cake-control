@@ -49,9 +49,10 @@ type Metrics interface {
 
 // Reconciler 是 desired → applied 的唯一总装层。
 type Reconciler struct {
-	mu      sync.Mutex
-	clock   clock.Clock
-	metrics Metrics
+	mu        sync.Mutex
+	clock     clock.Clock
+	metrics   Metrics
+	onApplied func(Plan)
 
 	applyMu sync.Mutex
 
@@ -88,6 +89,21 @@ func New(c clock.Clock, dps []dataplane.DataPlane, st store.Store, bus *event.Bu
 		maxAttempts:     3,
 		lastApplied:     make(map[string]map[string]dataplane.ApplyRequest),
 	}
+}
+
+// SetOnApplied 注入 apply 成功并持久化后的回调（control 用于写 last_good）。
+func (r *Reconciler) SetOnApplied(fn func(Plan)) {
+	r.mu.Lock()
+	r.onApplied = fn
+	r.mu.Unlock()
+}
+
+// SetDegradedReadonly 标记当前进程处于 last_good 只读降级状态。
+func (r *Reconciler) SetDegradedReadonly(msg string) {
+	r.mu.Lock()
+	r.status.State = store.StatusDegradedReadonly
+	r.status.LastError = msg
+	r.mu.Unlock()
 }
 
 // SetMetrics 注入可选指标记录器；nil 关闭记录。
@@ -263,6 +279,12 @@ func (r *Reconciler) Apply(ctx context.Context, plan Plan) error {
 		r.status.LastError = err.Error()
 		r.mu.Unlock()
 		return err
+	}
+	r.mu.Lock()
+	cb := r.onApplied
+	r.mu.Unlock()
+	if cb != nil {
+		cb(plan)
 	}
 	r.publish("apply", plan.Generation, "")
 	return nil

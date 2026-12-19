@@ -153,6 +153,12 @@ func newDaemon(cfg config.Config, configPath string, opts cliOptions, level *slo
 		dp = tuncake.NewUnix(strings.TrimSpace(cfg.DataplaneSocket))
 	}
 	requireDataPlane := cfg.RequireDataPlane
+	retention := control.RetentionPolicy{
+		AuditDays:     cfg.Retention.AuditDays,
+		EventsDays:    cfg.Retention.EventsDays,
+		SamplesDays:   cfg.Retention.SamplesDays,
+		TelemetryDays: cfg.Retention.TelemetryDays,
+	}
 	ctrl, err := control.New(control.Options{
 		DBPath:    cfg.DBPath,
 		DataPlane: dp,
@@ -162,6 +168,7 @@ func newDaemon(cfg config.Config, configPath string, opts cliOptions, level *slo
 		Tick:             time.Duration(cfg.TickMS) * time.Millisecond,
 		ApplyTimeout:     time.Duration(cfg.ApplyTimeoutMS) * time.Millisecond,
 		RequireDataPlane: &requireDataPlane,
+		Retention:        &retention,
 	})
 	if err != nil {
 		return nil, err

@@ -6,11 +6,12 @@ import "time"
 type Status string
 
 const (
-	StatusPending        Status = "pending"
-	StatusApplied        Status = "applied"
-	StatusDegraded       Status = "degraded"
-	StatusFailed         Status = "failed"
-	StatusPendingRestart Status = "pending_restart"
+	StatusPending          Status = "pending"
+	StatusApplied          Status = "applied"
+	StatusDegraded         Status = "degraded"
+	StatusFailed           Status = "failed"
+	StatusPendingRestart   Status = "pending_restart"
+	StatusDegradedReadonly Status = "degraded_readonly"
 )
 
 // ActiveState 是当前 desired/applied 状态。

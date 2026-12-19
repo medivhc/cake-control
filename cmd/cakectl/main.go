@@ -539,7 +539,7 @@ func cmdAudit(args []string, cl *apiClient, out, errOut io.Writer) int {
 
 func cmdDB(args []string, cl *apiClient, out, errOut io.Writer) int {
 	if len(args) == 0 {
-		usageLine(errOut, "db backup --to PATH | db migrate")
+		usageLine(errOut, "db backup --to PATH | db verify --file PATH | db migrate")
 		return exitUsage
 	}
 	switch args[0] {
@@ -552,11 +552,20 @@ func cmdDB(args []string, cl *apiClient, out, errOut io.Writer) int {
 		}
 		payload, _ := json.Marshal(map[string]string{"path": *to})
 		return callAndPrint(cl, http.MethodPost, "/v1/db/backup", payload, out, errOut)
+	case "verify":
+		fs := newFlagSet("db verify", errOut)
+		file := fs.String("file", "", "backup file path on the server host")
+		if fs.Parse(args[1:]) != nil || *file == "" || fs.NArg() != 0 {
+			usageLine(errOut, "db verify --file /var/backups/cake-control.db")
+			return exitUsage
+		}
+		payload, _ := json.Marshal(map[string]string{"path": *file})
+		return callAndPrint(cl, http.MethodPost, "/v1/db/verify", payload, out, errOut)
 	case "migrate":
 		fmt.Fprintln(errOut, "cakectl: db migrate is not available over the API; cake-control runs SQLite migrations automatically at startup")
 		return exitFailed
 	default:
-		usageLine(errOut, "db backup --to PATH | db migrate")
+		usageLine(errOut, "db backup --to PATH | db verify --file PATH | db migrate")
 		return exitUsage
 	}
 }
@@ -755,6 +764,7 @@ func usage(w io.Writer) {
   cakectl audit [--since 1h] [--limit N]
   cakectl doctor
   cakectl db backup --to /var/backups/cake-control.db
+  cakectl db verify --file /var/backups/cake-control.db
   cakectl db migrate
   cakectl version
 

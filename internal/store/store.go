@@ -16,6 +16,9 @@ var ErrNotFound = errors.New("store: not found")
 // ErrStaleGeneration 表示要标记的代际已被更新或从未存在。
 var ErrStaleGeneration = errors.New("store: stale generation")
 
+// ErrReadOnly 表示控制面处于 last_good 降级只读模式，拒绝一切写操作。
+var ErrReadOnly = errors.New("store: degraded read-only")
+
 // Store 是 W-01 定义的最小持久化接口。见 docs/DESIGN.md §5.3。
 type Store interface {
 	Migrate(ctx context.Context) error

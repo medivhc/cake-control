@@ -52,12 +52,13 @@ func Open(ctx context.Context, opts OpenOptions) (*SQLite, error) {
 		}
 	}
 	q := url.Values{}
-	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "synchronous(NORMAL)")
-	q.Add("_pragma", "wal_autocheckpoint(1000)")
-	if opts.ReadOnly {
+	if !opts.ReadOnly {
+		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "synchronous(NORMAL)")
+		q.Add("_pragma", "wal_autocheckpoint(1000)")
+	} else {
 		q.Set("mode", "ro")
 	}
 	dsn := "file:" + opts.Path + "?" + q.Encode()
@@ -127,6 +128,32 @@ func (s *SQLite) Migrate(ctx context.Context) error {
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("store: commit migration %d: %w", version, err)
 		}
+	}
+	return s.ensureIncrementalAutoVacuum(ctx)
+}
+
+// ensureIncrementalAutoVacuum 把新库或旧库切换为 auto_vacuum=INCREMENTAL。
+// SQLite 只在 VACUUM 时真正重建页面布局，因此旧库升级会执行一次 VACUUM；
+// 迁移本身保持幂等，已是 incremental 的库不会重复 VACUUM。
+func (s *SQLite) ensureIncrementalAutoVacuum(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("store: acquire auto_vacuum connection: %w", err)
+	}
+	defer conn.Close()
+	var mode int
+	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		return fmt.Errorf("store: read auto_vacuum: %w", err)
+	}
+	if mode == 2 {
+		return nil
+	}
+	// PRAGMA auto_vacuum 是每连接设置，必须与 VACUUM 在同一连接执行才能生效。
+	if _, err := conn.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+		return fmt.Errorf("store: set auto_vacuum incremental: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
+		return fmt.Errorf("store: rewrite for auto_vacuum incremental: %w", err)
 	}
 	return nil
 }
@@ -442,10 +469,23 @@ func (s *SQLite) Backup(ctx context.Context, dst string) error {
 		return fmt.Errorf("store: vacuum into: %w", err)
 	}
 	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("store: chmod backup: %w", err)
 	}
+	if err := fsyncFile(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("store: sync backup: %w", err)
+	}
+	if _, err := VerifyBackup(ctx, tmp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("store: verify backup: %w", err)
+	}
 	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("store: rename backup: %w", err)
+	}
+	if err := fsyncDir(filepath.Dir(dst)); err != nil {
+		return fmt.Errorf("store: sync backup directory: %w", err)
 	}
 	return nil
 }

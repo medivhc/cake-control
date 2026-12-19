@@ -58,6 +58,8 @@ type Options struct {
 	// RequireDataPlane 控制 /v1/readyz 是否要求至少一个数据面在线；nil
 	// 默认要求（DESIGN §11.2），显式 false 用于纯策略/嵌入式无数据面模式。
 	RequireDataPlane *bool
+	// Retention 覆盖本地历史数据保留天数；nil 或字段 <=0 使用 DESIGN 默认值。
+	Retention *RetentionPolicy
 }
 
 type publicClockAdapter struct{ c Clock }
@@ -148,6 +150,11 @@ type Controller struct {
 	requireDataPlane bool
 	telemetry        *telemetry.Collector
 	registry         *dpreg.Registry
+	readOnly         bool
+	retention        RetentionPolicy
+	retCancel        context.CancelFunc
+	retWG            sync.WaitGroup
+	lastVacuum       time.Time
 
 	rulesMu       sync.RWMutex
 	program       *rules.Program
@@ -170,24 +177,17 @@ func New(opts Options) (*Controller, error) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, store.OpenOptions{Path: opts.DBPath})
 	if err != nil {
-		return nil, err
+		return newLastGoodController(opts, err)
 	}
 	if err := st.Migrate(ctx); err != nil {
 		_ = st.Close()
-		return nil, err
+		return newLastGoodController(opts, err)
 	}
 	var dps []dataplane.DataPlane
 	if opts.DataPlane != nil {
 		dps = append(dps, opts.DataPlane)
 	}
-	var clk clock.Clock = clock.New()
-	if opts.Clock != nil {
-		if c, ok := opts.Clock.(clock.Clock); ok {
-			clk = c
-		} else {
-			clk = publicClockAdapter{c: opts.Clock}
-		}
-	}
+	clk := resolveClock(opts.Clock)
 	tick := opts.Tick
 	if tick <= 0 {
 		tick = autorate.DefaultTick
@@ -215,7 +215,7 @@ func New(opts Options) (*Controller, error) {
 	if opts.ApplyTimeout > 0 {
 		reconciler.SetTimeouts(opts.ApplyTimeout, 0)
 	}
-	return &Controller{
+	c := &Controller{
 		clock:            clk,
 		store:            st,
 		dataplane:        opts.DataPlane,
@@ -230,6 +230,64 @@ func New(opts Options) (*Controller, error) {
 		requireDataPlane: requireDataPlane,
 		telemetry:        tm,
 		registry:         reg,
+		retention:        normalizeRetention(opts.Retention),
+	}
+	reconciler.SetOnApplied(c.lastGoodApplied)
+	return c, nil
+}
+
+func resolveClock(c Clock) clock.Clock {
+	if c == nil {
+		return clock.New()
+	}
+	if vc, ok := c.(clock.Clock); ok {
+		return vc
+	}
+	return publicClockAdapter{c: c}
+}
+
+// newLastGoodController 在 SQLite 不可打开/迁移失败时加载同目录 last_good.json，
+// 进入 degraded_readonly：不连接/修改数据面，拒绝写 API，只提供只读状态展示。
+func newLastGoodController(opts Options, dbErr error) (*Controller, error) {
+	lg, lgErr := store.ReadLastGood(opts.DBPath)
+	if lgErr != nil {
+		return nil, errors.Join(dbErr, lgErr)
+	}
+	clk := resolveClock(opts.Clock)
+	tick := opts.Tick
+	if tick <= 0 {
+		tick = autorate.DefaultTick
+	}
+	tm := telemetry.New()
+	tm.SetDBPath(opts.DBPath)
+	bus := event.NewBus()
+	bus.SetObserver(func(e event.Event) {
+		tm.ObserveEvent(e.Kind, e.Severity, e.At)
+	})
+	fallback := store.NewLastGoodStore(lg, dbErr.Error())
+	reconciler := reconcile.New(clk, nil, fallback, bus)
+	reconciler.SetMetrics(tm)
+	reconciler.SetDegradedReadonly("database unavailable; degraded read-only: " + dbErr.Error())
+	requireDataPlane := true
+	if opts.RequireDataPlane != nil {
+		requireDataPlane = *opts.RequireDataPlane
+	}
+	return &Controller{
+		clock:            clk,
+		store:            fallback,
+		reconciler:       reconciler,
+		events:           bus,
+		autorate:         opts.Autorate,
+		tick:             tick,
+		ar:               autorate.New(clk, nil),
+		arOverrides:      make(map[string]autorate.Mode),
+		arLast:           make(map[string]arLastState),
+		dbPath:           opts.DBPath,
+		requireDataPlane: requireDataPlane,
+		telemetry:        tm,
+		registry:         dpreg.NewRegistry(),
+		readOnly:         true,
+		retention:        normalizeRetention(opts.Retention),
 	}, nil
 }
 
@@ -242,6 +300,9 @@ func New(opts Options) (*Controller, error) {
 func (c *Controller) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if c.readOnly {
+		return nil
 	}
 	if c.dataplane != nil {
 		c.bgMu.Lock()
@@ -260,19 +321,19 @@ func (c *Controller) Start(ctx context.Context) error {
 			c.bgMu.Unlock()
 		}
 	}
-	if !c.autorate || c.dataplane == nil {
-		return nil
+	if c.autorate && c.dataplane != nil {
+		c.bgMu.Lock()
+		if c.arCancel == nil {
+			arCtx, cancel := context.WithCancel(ctx)
+			c.arCancel = cancel
+			c.arWG.Add(1)
+			c.bgMu.Unlock()
+			go c.autorateLoop(arCtx)
+		} else {
+			c.bgMu.Unlock()
+		}
 	}
-	c.bgMu.Lock()
-	if c.arCancel != nil {
-		c.bgMu.Unlock()
-		return nil
-	}
-	arCtx, cancel := context.WithCancel(ctx)
-	c.arCancel = cancel
-	c.arWG.Add(1)
-	c.bgMu.Unlock()
-	go c.autorateLoop(arCtx)
+	c.startRetention(ctx)
 	return nil
 }
 
@@ -480,6 +541,7 @@ func (c *Controller) stopMaintenance() {
 func (c *Controller) Close(ctx context.Context) error {
 	_ = ctx
 	c.stopAutorate()
+	c.stopRetention()
 	c.stopMaintenance()
 	c.events.Close()
 	var errs []error
@@ -966,6 +1028,7 @@ func (c *Controller) stepAutorate(ctx context.Context) (int, error) {
 				errs = append(errs, fmt.Errorf("control: autorate apply %s: %w", link, err))
 			} else {
 				c.ar.RecordApplySuccess(link)
+				c.updateLastGoodConfig(c.dataplane.Name(), req.Config)
 			}
 		}
 
