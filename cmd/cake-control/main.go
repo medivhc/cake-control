@@ -261,7 +261,7 @@ func (d *daemon) reload() error {
 	}
 	credentialsChanged := cur.AuthToken != loaded.AuthToken ||
 		cur.TLSCertFile != loaded.TLSCertFile || cur.TLSKeyFile != loaded.TLSKeyFile ||
-		cur.TLSClientCAFile != loaded.TLSClientCAFile ||
+		cur.TLSClientCAFile != loaded.TLSClientCAFile || cur.TLSCRLFile != loaded.TLSCRLFile ||
 		!slices.Equal(cur.TLSAllowedClients, loaded.TLSAllowedClients)
 	if d.transport != nil {
 		if err := d.transport.Reload(loaded); err != nil {
@@ -285,7 +285,7 @@ func checkReloadable(cur, next config.Config) error {
 		return errors.New("cake-control: db_path/socket/listen/dataplane_socket changes require restart")
 	}
 	tlsChanged := cur.TLSCertFile != next.TLSCertFile || cur.TLSKeyFile != next.TLSKeyFile ||
-		cur.TLSClientCAFile != next.TLSClientCAFile ||
+		cur.TLSClientCAFile != next.TLSClientCAFile || cur.TLSCRLFile != next.TLSCRLFile ||
 		!slices.Equal(cur.TLSAllowedClients, next.TLSAllowedClients)
 	if cur.AuthToken != next.AuthToken || tlsChanged {
 		if strings.TrimSpace(cur.Listen) == "" || strings.TrimSpace(next.Listen) == "" {

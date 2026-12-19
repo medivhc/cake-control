@@ -1,4 +1,4 @@
-# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换 + W-21 在线数据库迁移 + W-22 SSE 断点续传）
+# HTTP/JSON API（W-11 控制面 + W-14 传输/认证/CLI + W-15 可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换 + W-21 在线数据库迁移 + W-22 SSE 断点续传 + W-23 mTLS CRL 证书吊销）
 
 传输、认证、幂等与错误形状以 [DESIGN.md §10](DESIGN.md#10-对外-api) 为准。
 W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再返回
@@ -6,7 +6,7 @@ W-11 起业务端点返回真实数据或明确的 `409/422/503` 错误，不再
 `/v1/stats?window=` 聚合字段，详见下方“可观测性（W-15）”；W-16 补齐
 `/v1/readyz` 联合健康检查，详见“健康检查（W-16）”；W-17 接入保留清理、
 备份校验端点与 `last_good.json` 只读降级，详见“数据生命周期（W-17）”；
-W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”；W-20 支持 TCP/mTLS 传输凭证 SIGHUP 原子热轮换，详见“传输凭证热轮换（W-20）”；W-21 接入显式在线前向迁移端点与 `cakectl db migrate`，详见“在线数据库迁移（W-21）”；W-22 补齐 SSE `Last-Event-ID` 断点续传，详见“事件 SSE 流（W-19）”与“SSE 断点续传（W-22）”。
+W-18 接入远程 mTLS 与客户端证书 ACL，详见“远程 mTLS（W-18）”；W-19 接入事件 SSE 实时流与 `cakectl events --follow`，详见“事件 SSE 流（W-19）”；W-20 支持 TCP/mTLS 传输凭证 SIGHUP 原子热轮换，详见“传输凭证热轮换（W-20）”；W-21 接入显式在线前向迁移端点与 `cakectl db migrate`，详见“在线数据库迁移（W-21）”；W-22 补齐 SSE `Last-Event-ID` 断点续传，详见“事件 SSE 流（W-19）”与“SSE 断点续传（W-22）”；W-23 为 mTLS 增加可选客户端证书 CRL 吊销，详见“远程 mTLS（W-18）”与“CRL 证书吊销（W-23）”。
 
 ## 基础端点
 
@@ -203,7 +203,8 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
   超时；`require_dataplane`（默认 `true`）控制 `/v1/readyz` 是否要求至少一个
   数据面在线；`retention` 传入控制器保留清理任务（启动立即执行一次，之后每小时
   分批清理，字段 0 使用默认 180/30/7/90 天）；TCP/mTLS 模式下 `auth_token`
-  与全部 `tls_*` 字段可通过 SIGHUP 热轮换（见“传输凭证热轮换（W-20）”）。
+  与全部 `tls_*` 字段（含 `tls_crl_file`）可通过 SIGHUP 热轮换（见“传输凭证
+  热轮换（W-20）”与“CRL 证书吊销（W-23）”）。
 - **信号/服务生命周期**：
   - Linux：`SIGTERM/SIGINT` 优雅关闭（先停 HTTP server，再停后台循环、
     关闭数据面/DB）；`SIGHUP` 调用配置重载；`NOTIFY_SOCKET` 存在时在
@@ -283,48 +284,82 @@ W-13 不新增 HTTP 端点；规则在既有 `validate`/`activate` 流程中校�
 
 - **服务端配置**：`listen` 非空且配置 `tls_cert_file`、`tls_key_file`、
   `tls_client_ca_file`、`tls_allowed_clients`（至少一个非空条目）时启用
-  mTLS。四类 TLS 字段必须成组出现且与 `listen` 配套；非 loopback 监听必须
-  启用 mTLS。mTLS 模式下 `auth_token` 可省略；若配置则作为额外因子继续要求
-  `Authorization: Bearer ...`。
+  mTLS。四类 TLS 字段必须成组出现且与 `listen` 配套；可选
+  `tls_crl_file` 配置客户端证书吊销列表（W-23，见下节）；非 loopback 监听
+  必须启用 mTLS。mTLS 模式下 `auth_token` 可省略；若配置则作为额外因子继续
+  要求 `Authorization: Bearer ...`。
 - **TLS/ACL 语义**：`server.Listen` 使用最低 TLS 1.2，客户端证书强制
   `RequireAndVerifyClientCert`（由 `tls_client_ca_file` 验证链）；握手后
   客户端证书 Subject.CommonName 或任一 DNS SAN 必须精确命中
   `tls_allowed_clients`，否则握手失败。TLS 文件缺失/不可解析、CA 无有效
-  PEM、ACL 为空均使监听启动失败，不降级为明文/免认证。
+  PEM、ACL 为空均使监听启动失败，不降级为明文/免认证。配置
+  `tls_crl_file` 时还按 W-23 校验 CRL，被吊销或未被 CRL 覆盖的证书同样失败。
 - **CLI**：`cakectl` 全局参数新增 `--ca PATH`（私有根 CA，省略时用系统根）、
   `--client-cert PATH` 与 `--client-key PATH`（必须成对）。三者仅允许用于
   `--server https://...`；用于 `http://` 或本地 `--socket` 返回用法错误（退出 2）。
   客户端不提供跳过服务端证书/主机名校验的开关。示例：
   `cakectl --server https://host:8443 --ca ca.pem --client-cert admin.crt --client-key admin.key state`。
 - **轮换/边界**：W-20 起证书/私钥/客户端 CA/ACL 与 `auth_token` 在
-  TCP/mTLS 模式下可通过 SIGHUP 在线热轮换（见下节）；CRL/OCSP、按路径/动作
-  RBAC 与多租户仍未实现；ACL 身份为握手时确认的连接级全局管理身份。
+  TCP/mTLS 模式下可通过 SIGHUP 在线热轮换（见下节）；W-23 起可选
+  `tls_crl_file` 提供 CRL 吊销，且已建立连接的下一个 HTTP 请求会按当前 CRL
+  复查；OCSP、按路径/动作 RBAC 与多租户仍未实现。ACL 身份仍为握手时确认的
+  连接级全局管理身份。
+
+## CRL 证书吊销（W-23）
+
+- **配置与格式**：`tls_crl_file` 可选，仅 mTLS 模式生效（参与
+  `TLSConfigured`，未配置 `listen`/证书/密钥/客户端 CA/ACL 时使配置校验
+  失败）。支持 PEM `X509 CRL`（一个文件可含多个 CRL，覆盖多个客户端 CA）
+  或单个 DER CRL。
+- **加载校验**：启动或重载时读取并解析 CRL，要求 CRL issuer 命中
+  `tls_client_ca_file` 中的 CA 且签名通过该 CA 验证；要求存在 `nextUpdate`
+  且当前时间位于 `[thisUpdate, nextUpdate)`；同一签发 CA 的重复 CRL 拒绝。
+  文件缺失/不可解析/签名不符/未生效/已过期/非配置 CA 签发均使监听启动失败或
+  `SIGHUP` 重载失败（重载失败保留旧 CRL 生效）。
+- **校验语义**：握手 `VerifyConnection` 对通过证书链校验的客户端叶证书按
+  签发 CA 证书指纹匹配 CRL；序列号被任一条目吊销则握手失败；若叶证书签发
+  CA 未被任何已加载 CRL 覆盖，同样 fail-closed 拒绝握手。每个 HTTP 请求
+  （包括已建立的 keep-alive 连接）按当前传输状态中的 CRL 复查
+  `VerifiedChains`，被吊销/未覆盖或 CRL 已离开有效期时在业务 handler 前返回
+  `403` RFC 7807：
+  `type=https://cake-control.local/errors/client-revoked`、
+  `code=auth.client_revoked`。
+- **热轮换**：`SIGHUP` 可原子替换 `tls_crl_file`（见“传输凭证热轮换
+  （W-20）”）。更新 CRL 文件并重载后，新 TLS 握手使用新 CRL；已建立连接
+  不强制断开，但其下一个 HTTP 请求按新 CRL 拒绝或放行。重载校验失败时旧
+  CRL 保持不变。
+- **边界**：不自动从 CRL Distribution Point 拉取或定时刷新，不实现 OCSP
+  查询，也不内置 CRL 签发工具；运维须在 `nextUpdate` 前更新文件并重载/
+  重启，否则 CRL 过期后新握手与后续请求 fail-closed 拒绝。CRL 只覆盖客户端
+  证书，服务端证书吊销不在范围内。
 
 ## 传输凭证热轮换（W-20）
 
 - **可热轮换字段（TCP/mTLS 模式）**：`auth_token`、`tls_cert_file`、
-  `tls_key_file`、`tls_client_ca_file`、`tls_allowed_clients`（ACL 增删/重排）。
+  `tls_key_file`、`tls_client_ca_file`、`tls_crl_file`（W-23）、
+  `tls_allowed_clients`（ACL 增删/重排）。
   通过 Linux daemon `SIGHUP` 重新读取配置文件；若同时修改 `log_level` 也会
   一并生效。本地 socket/named pipe 不受这些字段影响，本地模式配置它们仍返回
   `require restart`。
-- **原子生效**：先完整校验 `Config.Validate` 并加载新证书/密钥/CA/ACL，
+- **原子生效**：先完整校验 `Config.Validate` 并加载新证书/密钥/CA/CRL/ACL，
   成功后一次性替换传输状态；任一步失败（文件缺失/不可解析、证书与私钥不
-  匹配、CA 无有效 PEM、ACL 为空等）返回错误，旧凭证/旧配置继续生效，不出现
-  半更新状态。
+  匹配、CA 无有效 PEM、CRL 签名/有效期错误、ACL 为空等）返回错误，旧凭证/
+  旧配置继续生效，不出现半更新状态。
 - **生效时机**：明文 TCP 的 `auth_token` 与 mTLS 可选 Bearer 在后续每个
-  HTTP 请求按新值校验；服务端证书、客户端 CA 与 ACL 在后续新的 TLS 握手
-  生效。已建立的 TLS 连接/HTTP keep-alive 会话不会被强制断开，仍使用握手
-  时的客户端身份直至连接关闭；需要立即撤销所有旧会话时应重启服务或断开
-  连接。新握手拿到的服务端证书为轮换后证书。
+  HTTP 请求按新值校验；服务端证书、客户端 CA、ACL 与 CRL 在后续新的 TLS
+  握手生效。W-23 起当前 CRL 还在每个后续 HTTP 请求复查，因此已建立的
+  TLS/keep-alive 连接在 CRL 轮换后下一个请求即被拒绝或放行；连接本身不会因
+  其他凭证轮换被强制断开，非 CRL 的客户端身份仍使用握手时确认结果直至连接
+  关闭。新握手拿到的服务端证书为轮换后证书。
 - **仍需重启**：`listen`/`socket`/`db_path`/`dataplane_socket` 等端点或连接
   参数变更；明文 TCP 与 mTLS 之间切换传输模式；`tick_ms`/`apply_timeout_ms`/
   `require_dataplane`/`retention` 变更；本地模式修改 `auth_token` 或 `tls_*`。
   这些变更由 `checkReloadable` 显式返回 `require restart`，不伪造成功。
 - **平台边界**：运行期重载入口当前为 Linux daemon 的 `SIGHUP`；Windows
   Service / Android 嵌入式路径共享 `server.ReloadableTransport` 的 Go 代码
-  但未接入各自的重载信号/控制入口，运行期修改仍需重启。未实现 CRL/OCSP
-  即时吊销、跨进程/多实例广播或按路径 RBAC；证书文件权限/外部原子替换由
-  运维负责。
+  但未接入各自的重载信号/控制入口，运行期修改仍需重启。W-23 已实现持久化
+  CRL 吊销与轮换；OCSP 查询、跨进程/多实例广播或按路径 RBAC 仍未实现；
+  证书/CRL 文件权限与外部原子替换由运维负责。
 
 ## 数据生命周期（W-17）
 

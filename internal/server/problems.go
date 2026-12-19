@@ -13,3 +13,11 @@ var problemUnauthorized = apiv1.Problem{
 	Code:   "server.unauthorized",
 	Detail: "missing or invalid bearer token",
 }
+
+var problemRevoked = apiv1.Problem{
+	Type:   "https://cake-control.local/errors/client-revoked",
+	Title:  "client certificate revoked",
+	Status: http.StatusForbidden,
+	Code:   "auth.client_revoked",
+	Detail: "client certificate is revoked or not covered by the configured CRL",
+}
