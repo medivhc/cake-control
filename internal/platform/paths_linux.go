@@ -15,4 +15,6 @@ func defaultPaths() Paths {
 	}
 }
 
-func platformFeatures() []string { return []string{"systemd", "unix-socket", "netlink", "tun"} }
+func platformFeatures() []string {
+	return []string{"systemd-notify", "unix-socket", "so-peercred", "sighup-reload"}
+}

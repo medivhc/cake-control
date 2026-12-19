@@ -21,4 +21,4 @@ func defaultPaths() Paths {
 	}
 }
 
-func platformFeatures() []string { return []string{"windows-service", "named-pipe", "wintun"} }
+func platformFeatures() []string { return []string{"windows-service", "named-pipe", "pipe-acl"} }

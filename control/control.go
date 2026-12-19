@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
@@ -14,11 +15,15 @@ import (
 	"github.com/medivhc/cake-control/dataplane"
 	"github.com/medivhc/cake-control/internal/autorate"
 	"github.com/medivhc/cake-control/internal/clock"
+	"github.com/medivhc/cake-control/internal/config"
+	dpreg "github.com/medivhc/cake-control/internal/dataplane"
 	"github.com/medivhc/cake-control/internal/event"
 	"github.com/medivhc/cake-control/internal/policy"
 	"github.com/medivhc/cake-control/internal/reconcile"
 	"github.com/medivhc/cake-control/internal/rules"
+	"github.com/medivhc/cake-control/internal/server"
 	"github.com/medivhc/cake-control/internal/store"
+	"github.com/medivhc/cake-control/internal/telemetry"
 )
 
 // ErrInvalidPolicy 表示策略 JSON 未通过解码/校验。
@@ -27,6 +32,15 @@ var ErrInvalidPolicy = errors.New("control: invalid policy")
 // ErrInvalidAutorateMode 表示 POST /v1/autorate 的 mode 不在允许枚举内。
 var ErrInvalidAutorateMode = errors.New("control: invalid autorate mode")
 
+// Clock 是公共库可注入的时钟接口；只引用标准库类型，不泄漏 internal。
+// 在本模块内传入 clock.VirtualClock 时可同时驱动内部定时器；外部实现
+// 至少提供 Now/Since/After，内部定时器会退化为基于 After 的适配器。
+type Clock interface {
+	Now() time.Time
+	Since(time.Time) time.Duration
+	After(time.Duration) <-chan time.Time
+}
+
 // Options 是公共库初始化参数。
 type Options struct {
 	DBPath    string
@@ -34,10 +48,70 @@ type Options struct {
 	// Autorate 为 true 时 Start 启动后台 autorate tick；默认 false。
 	// 策略本身默认 autorate=off，只有显式开启模式后才改速率。
 	Autorate bool
-	// Clock 可选，测试注入 VirtualClock；nil 使用系统时钟。
-	Clock clock.Clock
-	// Tick 是后台 autorate tick 周期；<=0 使用 250ms。
+	// Clock 可选，测试注入虚拟时钟；nil 使用系统时钟。
+	Clock Clock
+	// Tick 是后台维护与 autorate tick 周期；<=0 使用 250ms。
 	Tick time.Duration
+	// ApplyTimeout 是策略 apply 超时；<=0 使用 reconcile 默认 5s。
+	ApplyTimeout time.Duration
+}
+
+type publicClockAdapter struct{ c Clock }
+
+func (a publicClockAdapter) Now() time.Time                  { return a.c.Now() }
+func (a publicClockAdapter) Since(t time.Time) time.Duration { return a.c.Since(t) }
+func (a publicClockAdapter) After(d time.Duration) <-chan time.Time {
+	return a.c.After(d)
+}
+func (a publicClockAdapter) NewTimer(d time.Duration) clock.Timer {
+	t := &afterTimer{c: a.c, ch: make(chan time.Time, 1)}
+	t.Reset(d)
+	return t
+}
+
+// afterTimer 把 Clock.After 适配为内部 clock.Timer；仅用于外部最小 Clock 实现。
+type afterTimer struct {
+	c      Clock
+	mu     sync.Mutex
+	ch     chan time.Time
+	gen    uint64
+	active bool
+}
+
+func (t *afterTimer) C() <-chan time.Time { return t.ch }
+
+func (t *afterTimer) Stop() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	was := t.active
+	t.active = false
+	t.gen++
+	return was
+}
+
+func (t *afterTimer) Reset(d time.Duration) bool {
+	t.mu.Lock()
+	was := t.active
+	t.gen++
+	gen := t.gen
+	t.active = true
+	t.mu.Unlock()
+	ch := t.c.After(d)
+	go func() {
+		<-ch
+		t.mu.Lock()
+		if !t.active || t.gen != gen {
+			t.mu.Unlock()
+			return
+		}
+		t.active = false
+		t.mu.Unlock()
+		select {
+		case t.ch <- t.c.Now():
+		default:
+		}
+	}()
+	return was
 }
 
 // Controller 是嵌入式控制面。
@@ -58,7 +132,17 @@ type Controller struct {
 
 	bgMu     sync.Mutex
 	arCancel context.CancelFunc
+	bgCancel context.CancelFunc
 	arWG     sync.WaitGroup
+	bgWG     sync.WaitGroup
+
+	reconcileNext    time.Time
+	reconcileDelay   time.Duration
+	lastReconcileErr string
+
+	dbPath    string
+	telemetry *telemetry.Collector
+	registry  *dpreg.Registry
 
 	rulesMu sync.RWMutex
 	program *rules.Program
@@ -71,7 +155,8 @@ type arLastState struct {
 }
 
 // New 打开数据库、迁移并装配 reconciler。
-// TODO(W-14): last_good 降级启动与后台 reconcile 循环。
+// 启动/降级 reconcile、telemetry 轮询与 autorate 后台循环由 Start 接线；
+// last_good.json fail-static 尚未实现，DB 损坏会在 New 显式返回错误。
 func New(opts Options) (*Controller, error) {
 	if opts.DBPath == "" {
 		return nil, errors.New("control: DBPath is required")
@@ -89,33 +174,75 @@ func New(opts Options) (*Controller, error) {
 	if opts.DataPlane != nil {
 		dps = append(dps, opts.DataPlane)
 	}
-	clk := opts.Clock
-	if clk == nil {
-		clk = clock.New()
+	var clk clock.Clock = clock.New()
+	if opts.Clock != nil {
+		if c, ok := opts.Clock.(clock.Clock); ok {
+			clk = c
+		} else {
+			clk = publicClockAdapter{c: opts.Clock}
+		}
 	}
 	tick := opts.Tick
 	if tick <= 0 {
 		tick = autorate.DefaultTick
 	}
 	bus := event.NewBus()
+	reg := dpreg.NewRegistry()
+	reg.SetEventBus(bus)
+	if opts.DataPlane != nil {
+		if err := reg.Register(opts.DataPlane); err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+	}
+	reconciler := reconcile.New(clk, dps, st, bus)
+	if opts.ApplyTimeout > 0 {
+		reconciler.SetTimeouts(opts.ApplyTimeout, 0)
+	}
 	return &Controller{
 		clock:       clk,
 		store:       st,
 		dataplane:   opts.DataPlane,
-		reconciler:  reconcile.New(clk, dps, st, bus),
+		reconciler:  reconciler,
 		events:      bus,
 		autorate:    opts.Autorate,
 		tick:        tick,
 		ar:          autorate.New(clk, nil),
 		arOverrides: make(map[string]autorate.Mode),
 		arLast:      make(map[string]arLastState),
+		dbPath:      opts.DBPath,
+		telemetry:   telemetry.New(),
+		registry:    reg,
 	}, nil
 }
 
-// Start 启动后台任务；W-11 的 apply 由 ActivatePolicy 同步驱动。
-// Options.Autorate=true 时启动 autorate tick 循环；默认 off 不启动。
-// TODO(W-14): telemetry 后台轮询。
+// Start 启动后台维护任务：
+//   - 读取当前 active_state，对 pending/degraded 代际做一次启动对账
+//     （数据面不在线时进入 degraded 并后台退避重试，不崩溃）；
+//   - 周期轮询数据面 Snapshot 到 telemetry（W-14）；
+//   - Options.Autorate=true 时启动 autorate tick 循环（daemon 启用；
+//     策略级 autorate 默认 off，显式切换模式后才调整速率）。
 func (c *Controller) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c.dataplane != nil {
+		c.bgMu.Lock()
+		if c.bgCancel == nil {
+			loopCtx, cancel := context.WithCancel(ctx)
+			c.bgCancel = cancel
+			c.bgWG.Add(1)
+			c.bgMu.Unlock()
+
+			c.pollTelemetry(loopCtx)
+			if err := c.tryReconcile(loopCtx, true); err != nil {
+				c.publishEvent("reconcile.failed", "", "warn", err.Error())
+			}
+			go c.maintenanceLoop(loopCtx)
+		} else {
+			c.bgMu.Unlock()
+		}
+	}
 	if !c.autorate || c.dataplane == nil {
 		return nil
 	}
@@ -124,12 +251,138 @@ func (c *Controller) Start(ctx context.Context) error {
 		c.bgMu.Unlock()
 		return nil
 	}
-	loopCtx, cancel := context.WithCancel(ctx)
+	arCtx, cancel := context.WithCancel(ctx)
 	c.arCancel = cancel
-	c.bgMu.Unlock()
-
 	c.arWG.Add(1)
-	go c.autorateLoop(loopCtx)
+	c.bgMu.Unlock()
+	go c.autorateLoop(arCtx)
+	return nil
+}
+
+func (c *Controller) maintenanceLoop(ctx context.Context) {
+	defer c.bgWG.Done()
+	timer := c.clock.NewTimer(c.tick)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C():
+			c.pollTelemetry(ctx)
+			if err := c.tryReconcile(ctx, false); err != nil && !errors.Is(err, context.Canceled) {
+				c.publishEvent("reconcile.failed", "", "warn", err.Error())
+			}
+			timer.Reset(c.tick)
+		}
+	}
+}
+
+func (c *Controller) pollTelemetry(ctx context.Context) {
+	if c.dataplane == nil || c.telemetry == nil {
+		return
+	}
+	snap, err := c.dataplane.Snapshot(ctx)
+	if err != nil {
+		return
+	}
+	c.telemetry.Observe(snap)
+}
+
+func (c *Controller) tryReconcile(ctx context.Context, force bool) error {
+	if c.dataplane == nil {
+		return nil
+	}
+	now := c.clock.Now()
+	if now.IsZero() {
+		now = time.Now()
+	}
+	c.bgMu.Lock()
+	next := c.reconcileNext
+	c.bgMu.Unlock()
+	if !force && !next.IsZero() && now.Before(next) {
+		return nil
+	}
+	err := c.reconcilePending(ctx)
+	c.bgMu.Lock()
+	if err != nil {
+		delay := c.reconcileDelay
+		if delay <= 0 {
+			delay = c.tick * 4
+			if delay < time.Second {
+				delay = time.Second
+			}
+		} else if delay < 30*time.Second {
+			delay *= 2
+			if delay > 30*time.Second {
+				delay = 30 * time.Second
+			}
+		}
+		c.reconcileDelay = delay
+		c.reconcileNext = now.Add(delay)
+		prev := c.lastReconcileErr
+		c.lastReconcileErr = err.Error()
+		c.bgMu.Unlock()
+		if prev != err.Error() {
+			// 事件发布不阻塞维护循环；详细状态已由 store.MarkDegraded 持久化。
+			_ = prev
+		}
+		return err
+	}
+	c.reconcileDelay = 0
+	c.reconcileNext = time.Time{}
+	c.lastReconcileErr = ""
+	c.bgMu.Unlock()
+	return nil
+}
+
+// reconcilePending 重新应用当前 desired generation（启动恢复/降级重试）。
+// 只处理 pending/degraded 代际；failed 需人工处理，不自动覆盖 last_good。
+func (c *Controller) reconcilePending(ctx context.Context) error {
+	if c.dataplane == nil {
+		return nil
+	}
+	active, err := c.store.Active(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if active.Generation == 0 || active.PolicyID == "" || active.Revision <= 0 {
+		return nil
+	}
+	switch active.Status {
+	case store.StatusPending, store.StatusDegraded:
+	default:
+		return nil
+	}
+	doc, err := c.store.GetRevision(ctx, active.PolicyID, active.Revision)
+	if err != nil {
+		return fmt.Errorf("control: reconcile revision: %w", err)
+	}
+	caps, err := c.dataplane.Capabilities(ctx)
+	if err != nil {
+		msg := fmt.Sprintf("reconcile: dataplane capabilities: %v", err)
+		_ = c.store.MarkDegraded(ctx, active.Generation, msg)
+		return fmt.Errorf("control: reconcile capabilities: %w", err)
+	}
+	compiled, diags := policy.Compile(doc, caps)
+	for _, d := range diags {
+		if d.Severity == "error" {
+			msg := fmt.Sprintf("reconcile: %s: %s", d.Code, d.Message)
+			_ = c.store.MarkFailed(ctx, active.Generation, msg)
+			return fmt.Errorf("%w: %s", ErrInvalidPolicy, msg)
+		}
+	}
+	c.setProgram(compiled.Program)
+	if active.AppliedGeneration == active.Generation && caps.Generation == active.Generation {
+		return c.store.MarkApplied(ctx, active.Generation, active.DesiredHash, store.StatusApplied, "")
+	}
+	plan := c.buildPlan(uint64(active.Generation), active.DesiredHash, active.PolicyID, active.Revision, doc, compiled, caps, "reconcile")
+	if err := c.reconciler.Apply(ctx, plan); err != nil {
+		return err
+	}
+	c.syncAutoratePolicies(ctx, doc, compiled, c.clock.Now())
 	return nil
 }
 
@@ -160,10 +413,21 @@ func (c *Controller) stopAutorate() {
 	c.arWG.Wait()
 }
 
+func (c *Controller) stopMaintenance() {
+	c.bgMu.Lock()
+	if c.bgCancel != nil {
+		c.bgCancel()
+		c.bgCancel = nil
+	}
+	c.bgMu.Unlock()
+	c.bgWG.Wait()
+}
+
 // Close 按“先停写、再停后台、最后关闭数据面/DB”的顺序关闭。
 func (c *Controller) Close(ctx context.Context) error {
 	_ = ctx
 	c.stopAutorate()
+	c.stopMaintenance()
 	c.events.Close()
 	var errs []error
 	if c.dataplane != nil {
@@ -175,6 +439,23 @@ func (c *Controller) Close(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// Handler 返回绑定当前控制器、store、reconciler、telemetry 与 registry 的
+// HTTP handler。认证/传输（Unix socket、named pipe 或显式 TCP）由 server.Listen
+// 在监听阶段施加。导出签名只使用标准库类型，不泄漏 internal 类型。
+func (c *Controller) Handler(version, commit string) http.Handler {
+	srv := server.New(config.Config{DBPath: c.dbPath}, server.Deps{
+		Version:   version,
+		Commit:    commit,
+		Store:     c.store,
+		Reconcile: c.reconciler,
+		Telemetry: c.telemetry,
+		Registry:  c.registry,
+		Activator: c,
+		Autorate:  c,
+	})
+	return srv.Handler()
 }
 
 // ApplyPolicyJSON 校验并保存一份策略 revision；是否激活由独立方法完成
@@ -883,7 +1164,34 @@ func (c *Controller) ActivatePolicy(ctx context.Context, id string, rev int64) (
 			c.dataplane.Name(), len(compiled.Program.Rules)))
 	}
 
-	plan := reconcile.Plan{Generation: uint64(gen), Hash: out.Hash}
+	plan := c.buildPlan(uint64(gen), out.Hash, id, rev, doc, compiled, caps, "policy")
+	if err := c.reconciler.Apply(ctx, plan); err != nil {
+		st := c.reconciler.Status()
+		out.Status = string(st.State)
+		out.AppliedGeneration = st.AppliedGeneration
+		out.RequiresRestart = st.RequiresRestart
+		return out, err
+	}
+	st := c.reconciler.Status()
+	out.Status = string(st.State)
+	out.AppliedGeneration = st.AppliedGeneration
+	out.RequiresRestart = st.RequiresRestart
+	return out, nil
+}
+
+// buildPlan 把编译结果转换为按链路顺序下发的 reconcile 计划。
+// prefix 区分新激活（policy）与启动/降级对账（reconcile）的幂等键。
+func (c *Controller) buildPlan(
+	generation uint64,
+	hash string,
+	id string,
+	rev int64,
+	doc policy.Document,
+	compiled policy.Compiled,
+	caps apiv1.Capabilities,
+	prefix string,
+) reconcile.Plan {
+	plan := reconcile.Plan{Generation: generation, Hash: hash}
 	firstCall := true
 	for _, link := range doc.Links {
 		cl, ok := compiled.Links[link.Link]
@@ -896,12 +1204,12 @@ func (c *Controller) ActivatePolicy(ctx context.Context, id string, rev int64) (
 			firstCall = false
 		}
 		req := dataplane.ApplyRequest{
-			Generation:         uint64(gen),
+			Generation:         generation,
 			ExpectedGeneration: expected,
-			IdempotencyKey:     fmt.Sprintf("policy:%s:rev%d:gen%d:%s", id, rev, gen, link.Link),
+			IdempotencyKey:     fmt.Sprintf("%s:%s:rev%d:gen%d:%s", prefix, id, rev, generation, link.Link),
 			Config:             dataplane.Config{Link: link.Link, Direction: string(link.Direction)},
 		}
-		if c.dataplane.Name() == "fwdstack" {
+		if c.dataplane != nil && c.dataplane.Name() == "fwdstack" {
 			req.Config.Fwdstack = &dataplane.FwdstackConfig{
 				QueueKind:  cl.Fwdstack.QueueKind,
 				QueueLimit: cl.Fwdstack.QueueLimit,
@@ -925,18 +1233,7 @@ func (c *Controller) ActivatePolicy(ctx context.Context, id string, rev int64) (
 		}
 		plan.Calls = append(plan.Calls, reconcile.Call{Plane: c.dataplane, Request: req})
 	}
-	if err := c.reconciler.Apply(ctx, plan); err != nil {
-		st := c.reconciler.Status()
-		out.Status = string(st.State)
-		out.AppliedGeneration = st.AppliedGeneration
-		out.RequiresRestart = st.RequiresRestart
-		return out, err
-	}
-	st := c.reconciler.Status()
-	out.Status = string(st.State)
-	out.AppliedGeneration = st.AppliedGeneration
-	out.RequiresRestart = st.RequiresRestart
-	return out, nil
+	return plan
 }
 
 func (c *Controller) setProgram(p *rules.Program) {

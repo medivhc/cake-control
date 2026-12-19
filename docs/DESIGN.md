@@ -1737,6 +1737,16 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
 
 ## 9. 平台集成（W-14）
 
+> **W-14 实现边界（2026-12-19）**：控制面侧已落地 Linux systemd
+> notify/信号与 SIGHUP 重载、Unix socket 0600 + `SO_PEERCRED`、Windows
+> Service runner + named pipe ACL（基于 `golang.org/x/sys/windows`，未引入
+> `go-winio`）、YAML/JSON 配置、daemon/cakectl 接线、dataplane supervisor
+> 退避重连、telemetry 轮询与 Android 嵌入式生命周期。真实平台 FlowOwner
+> （netlink+/proc、IP Helper、`getConnectionOwnerUid`）、DNS 代理、
+> `wintun`/Android `FromFD` 数据面后端与 `last_good.json` fail-static 尚未
+> 实现；Windows/Android 运行期行为未在对应真机/runner 验证。详见
+> [PLATFORMS.md](PLATFORMS.md) 与 [W-14 验收记录](acceptance/w14-platform.md)。
+
 ### 9.1 能力矩阵
 
 | 能力 | Linux | Windows | Android |

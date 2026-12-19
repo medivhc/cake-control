@@ -27,10 +27,15 @@ type Service interface {
 	Run(ctx context.Context, serve func(context.Context) error) error
 }
 
-// Detect 返回编译/运行平台信息。Admin 在 W-02 恒为 false。
-// TODO(W-14): 通过平台 API 检测 CAP_NET_ADMIN / 管理员 / VpnService。
+// Reloadable 是可选接口：Linux 通过 SIGHUP 重新加载运行时配置。
+type Reloadable interface {
+	RunWithReload(ctx context.Context, serve func(context.Context) error, reload func() error) error
+}
+
+// Detect 返回编译/运行平台信息。Admin 通过平台 API 检测：
+// Linux 为 root 或 CAP_NET_ADMIN，Windows 为提升令牌，Android 为 root。
 func Detect() Capabilities {
-	return Capabilities{OS: runtime.GOOS, Arch: runtime.GOARCH, Features: platformFeatures()}
+	return Capabilities{OS: runtime.GOOS, Arch: runtime.GOARCH, Admin: admin(), Features: platformFeatures()}
 }
 
 // DefaultPaths 返回平台默认路径；可用环境变量/flag 覆盖。

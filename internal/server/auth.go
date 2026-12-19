@@ -8,11 +8,37 @@ import (
 
 // PeerAllowed 校验本地 socket 对端身份。
 //
-// W-11 保持默认拒绝：W-14 完成 SO_PEERCRED / named pipe ACL 之前，不暴露
-// 任何本地 socket，也不把占位值当成“已认证”。
+// Linux/Android Unix socket 使用 SO_PEERCRED：只接受同 UID 或 root 对端；
+// Windows named pipe 由创建时的 ACL 限制，仅允许 Administrators /
+// LocalSystem / 服务 SID 连接。其他平台或 nil 连接默认拒绝。
 func PeerAllowed(conn net.Conn) bool {
-	_ = conn
-	return false
+	if conn == nil {
+		return false
+	}
+	return peerAllowed(conn)
+}
+
+// authListener 在 Accept 阶段拒绝未认证的本地连接，避免把权限检查留给
+// handler（也保持 handler 在 httptest 中可直接测试）。
+type authListener struct {
+	net.Listener
+}
+
+func (l authListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if PeerAllowed(c) {
+			return c, nil
+		}
+		_ = c.Close()
+	}
+}
+
+func wrapPeerListener(ln net.Listener) net.Listener {
+	return authListener{Listener: ln}
 }
 
 // RequireBearer 是最小 Bearer token 中间件（用于显式 TCP 开发模式）。

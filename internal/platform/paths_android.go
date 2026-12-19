@@ -16,4 +16,4 @@ func defaultPaths() Paths {
 	}
 }
 
-func platformFeatures() []string { return []string{"vpnservice", "gomobile", "uid-owner"} }
+func platformFeatures() []string { return []string{"gomobile", "embedded-controller"} }

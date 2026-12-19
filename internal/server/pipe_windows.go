@@ -2,15 +2,9 @@
 
 package server
 
-import (
-	"net"
-)
+import "net"
 
-// ListenNamedPipe 预留给 Windows Service。
-//
-// TODO(W-14): 使用 github.com/Microsoft/go-winio 的 ListenPipe，并设置
-// 仅 Administrators + NT SERVICE\cake-control 的 ACL。
+// ListenNamedPipe 创建带 ACL 的 Windows named pipe 监听器（兼容 W-02 API）。
 func ListenNamedPipe(path string) (net.Listener, error) {
-	_ = path
-	return nil, errWindowsPipeNotImplemented
+	return ListenLocal(path)
 }
