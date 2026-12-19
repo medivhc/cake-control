@@ -47,6 +47,8 @@ type transportState struct {
 	tlsConfig *tls.Config
 	authToken string
 	crls      map[string]*x509.RevocationList
+	allowed   map[string]struct{}
+	rbac      *config.TLSRBAC
 }
 
 // ReloadableTransport 是支持在线热轮换凭证的监听传输（W-20/W-23）。
@@ -71,6 +73,9 @@ func (t *ReloadableTransport) Listener() net.Listener { return t.ln }
 func (t *ReloadableTransport) Handler() http.Handler { return t.handler }
 
 func classifyTransport(cfg config.Config) (transportMode, error) {
+	if len(cfg.TLSRBAC) > 0 && !cfg.TLSConfigured() {
+		return 0, errors.New("server: tls_rbac requires mTLS")
+	}
 	if strings.TrimSpace(cfg.Listen) != "" {
 		if cfg.TLSConfigured() {
 			return transportTCPTLS, nil
@@ -88,6 +93,24 @@ func normalizedToken(token string) string {
 		return ""
 	}
 	return token
+}
+
+func normalizedAllowedClients(cfg config.Config) map[string]struct{} {
+	allowed := make(map[string]struct{}, len(cfg.TLSAllowedClients))
+	for _, name := range cfg.TLSAllowedClients {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			allowed[name] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+func compileTLSRBAC(cfg config.Config) (*config.TLSRBAC, error) {
+	if len(cfg.TLSRBAC) == 0 {
+		return nil, nil
+	}
+	return config.CompileTLSRBAC(cfg.TLSRBAC, cfg.TLSAllowedClients)
 }
 
 // ListenReloadable 创建支持 Reload 的传输。构造期行为与 Listen 完全一致。
@@ -111,8 +134,15 @@ func ListenReloadable(cfg config.Config, handler http.Handler) (*ReloadableTrans
 		if err != nil {
 			return nil, err
 		}
+		rbac, err := compileTLSRBAC(cfg)
+		if err != nil {
+			return nil, err
+		}
 		token := normalizedToken(cfg.AuthToken)
-		tr.state.Store(&transportState{tlsConfig: tlsCfg, authToken: token, crls: crls})
+		tr.state.Store(&transportState{
+			tlsConfig: tlsCfg, authToken: token, crls: crls,
+			allowed: normalizedAllowedClients(cfg), rbac: rbac,
+		})
 		raw, err := net.Listen("tcp", cfg.Listen)
 		if err != nil {
 			return nil, fmt.Errorf("server: listen tcp %s: %w", cfg.Listen, err)
@@ -128,7 +158,7 @@ func ListenReloadable(cfg config.Config, handler http.Handler) (*ReloadableTrans
 			},
 		}
 		tr.ln = tls.NewListener(raw, baseTLS)
-		tr.handler = dynamicBearer(enforceCRL(handler, &tr.state), &tr.state, false)
+		tr.handler = dynamicBearer(enforceCRL(enforceRBAC(handler, &tr.state), &tr.state), &tr.state, false)
 	case transportTCPPlain:
 		if strings.TrimSpace(cfg.AuthToken) == "" {
 			return nil, errors.New("server: TCP listen requires auth_token")
@@ -181,10 +211,16 @@ func (t *ReloadableTransport) Reload(next config.Config) error {
 		if err != nil {
 			return err
 		}
+		rbac, err := compileTLSRBAC(next)
+		if err != nil {
+			return err
+		}
 		t.state.Store(&transportState{
 			tlsConfig: tlsCfg,
 			authToken: normalizedToken(next.AuthToken),
 			crls:      crls,
+			allowed:   normalizedAllowedClients(next),
+			rbac:      rbac,
 		})
 	case transportTCPPlain:
 		if strings.TrimSpace(next.AuthToken) == "" {

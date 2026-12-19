@@ -262,7 +262,8 @@ func (d *daemon) reload() error {
 	credentialsChanged := cur.AuthToken != loaded.AuthToken ||
 		cur.TLSCertFile != loaded.TLSCertFile || cur.TLSKeyFile != loaded.TLSKeyFile ||
 		cur.TLSClientCAFile != loaded.TLSClientCAFile || cur.TLSCRLFile != loaded.TLSCRLFile ||
-		!slices.Equal(cur.TLSAllowedClients, loaded.TLSAllowedClients)
+		!slices.Equal(cur.TLSAllowedClients, loaded.TLSAllowedClients) ||
+		!sameTLSRBAC(cur.TLSRBAC, loaded.TLSRBAC)
 	if d.transport != nil {
 		if err := d.transport.Reload(loaded); err != nil {
 			return fmt.Errorf("cake-control: reload transport: %w", err)
@@ -286,7 +287,8 @@ func checkReloadable(cur, next config.Config) error {
 	}
 	tlsChanged := cur.TLSCertFile != next.TLSCertFile || cur.TLSKeyFile != next.TLSKeyFile ||
 		cur.TLSClientCAFile != next.TLSClientCAFile || cur.TLSCRLFile != next.TLSCRLFile ||
-		!slices.Equal(cur.TLSAllowedClients, next.TLSAllowedClients)
+		!slices.Equal(cur.TLSAllowedClients, next.TLSAllowedClients) ||
+		!sameTLSRBAC(cur.TLSRBAC, next.TLSRBAC)
 	if cur.AuthToken != next.AuthToken || tlsChanged {
 		if strings.TrimSpace(cur.Listen) == "" || strings.TrimSpace(next.Listen) == "" {
 			return errors.New("cake-control: auth_token/tls changes require TCP listen; require restart")
@@ -305,6 +307,20 @@ func checkReloadable(cur, next config.Config) error {
 		return errors.New("cake-control: retention changes require restart")
 	}
 	return nil
+}
+
+func sameTLSRBAC(a, b []config.RBACRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Client != b[i].Client ||
+			!slices.Equal(a[i].Methods, b[i].Methods) ||
+			!slices.Equal(a[i].Paths, b[i].Paths) {
+			return false
+		}
+	}
+	return true
 }
 
 func setLogLevel(level *slog.LevelVar, name string) {

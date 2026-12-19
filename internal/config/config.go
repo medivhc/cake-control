@@ -29,9 +29,12 @@ type Config struct {
 	// 配置后 mTLS 握手与后续请求都会按当前 CRL 拒绝已吊销/过期/未覆盖的叶证书。
 	TLSCRLFile        string   `json:"tls_crl_file" yaml:"tls_crl_file"`
 	TLSAllowedClients []string `json:"tls_allowed_clients" yaml:"tls_allowed_clients"`
-	DataplaneSocket   string   `json:"dataplane_socket" yaml:"dataplane_socket"`
-	TickMS            int      `json:"tick_ms" yaml:"tick_ms"`
-	ApplyTimeoutMS    int      `json:"apply_timeout_ms" yaml:"apply_timeout_ms"`
+	// TLSRBAC 可选按 mTLS 客户端身份限制 HTTP 方法与路径（W-24）；
+	// 空表示 tls_allowed_clients 保持全局管理权限，与既有行为兼容。
+	TLSRBAC         []RBACRule `json:"tls_rbac" yaml:"tls_rbac"`
+	DataplaneSocket string     `json:"dataplane_socket" yaml:"dataplane_socket"`
+	TickMS          int        `json:"tick_ms" yaml:"tick_ms"`
+	ApplyTimeoutMS  int        `json:"apply_timeout_ms" yaml:"apply_timeout_ms"`
 	// RequireDataPlane 控制 /v1/readyz 是否要求至少一个数据面在线（§11.2）。
 	RequireDataPlane bool      `json:"require_dataplane" yaml:"require_dataplane"`
 	LogLevel         string    `json:"log_level" yaml:"log_level"`
@@ -128,6 +131,14 @@ func (c Config) Validate() error {
 			if strings.TrimSpace(name) == "" {
 				return errors.New("config: tls_allowed_clients entries must be non-empty")
 			}
+		}
+	}
+	if len(c.TLSRBAC) > 0 {
+		if !tlsOn {
+			return errors.New("config: tls_rbac requires mTLS (tls_cert_file/tls_key_file/tls_client_ca_file/tls_allowed_clients)")
+		}
+		if _, err := CompileTLSRBAC(c.TLSRBAC, c.TLSAllowedClients); err != nil {
+			return err
 		}
 	}
 	if strings.TrimSpace(c.Listen) != "" {

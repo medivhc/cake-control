@@ -2556,3 +2556,33 @@ W-02 验收自检：
 - `medivhc/fwdstack` `docs/DESIGN.md`：队列插件、conntrack/NAT、
   平台边界。
 - `medivhc/agent-runtime` `docs/DESIGN.md`：SQLite/迁移/审计的舰队实践。
+
+## W-24 追加：mTLS 按路径/方法 RBAC
+
+- **缺口与范围**：W-18 的 `tls_allowed_clients` 是连接级全局 ACL，通过握手
+  的 mTLS 客户端可调用任意 HTTP 路由；W-20/W-23 只覆盖凭证与 CRL 热轮换。
+  W-24 在传输层认证之后、业务 handler 之前增加可选的按客户端身份的
+  HTTP 方法/路径授权，并纳入既有 `SIGHUP` 原子重载。
+- **配置模型**：`config.Config.TLSRBAC []RBACRule`（`tls_rbac`），每条规则
+  绑定 `tls_allowed_clients` 中的一个 `client`，声明允许的 `methods` 与
+  `paths`；配置校验要求 mTLS 已启用、每个 ACL 身份恰有一条规则、方法/路径
+  非空且合法。方法支持 `*` 或 HTTP token；路径支持精确值、`<prefix>/*`
+  前缀和 `*`/`/*`，拒绝查询串/片段与中间通配符。
+- **规则编译与判定**：`config.CompileTLSRBAC` 归一化并编译规则，
+  `TLSRBAC.Allowed(client, method, reqPath)` 在执行 `path.Clean` 后匹配，
+  nil/未知客户端默认拒绝。身份选择顺序与 W-18 ACL 相同（CommonName 优先，
+  然后 DNS SAN 命中 `tls_allowed_clients`），`server.clientIdentity` 与
+  握手 ACL 语义保持一致。
+- **中间件顺序**：mTLS handler 链为
+  `dynamicBearer -> enforceCRL -> enforceRBAC -> 业务 handler`。Bearer 与
+  CRL 仍按 W-20/W-23 规则先检查；RBAC 拒绝返回 `403`
+  `https://cake-control.local/errors/rbac-forbidden` / `auth.rbac_forbidden`。
+  未配置 `tls_rbac` 时中间件直接放行，保持 W-18 兼容。
+- **状态与重载**：`transportState` 保存归一化 ACL 集合与编译后的 RBAC；
+  `ListenReloadable` 与 `Reload` 都先完整校验/编译再原子替换状态，任一
+  TLS 材料或 RBAC 错误均保留旧状态。`cmd/cake-control` 将 `TLSRBAC` 纳入
+  `credentialsChanged` 与 `checkReloadable`，TCP/mTLS 可 SIGHUP 热更新，
+  本地模式或传输模式/监听地址变更仍要求重启。已建立 keep-alive 连接的下一
+  请求按新状态检查。
+- **明确未实现**：OCSP、多租户/行级权限、动态策略库、代理重写路径识别及
+  真实 Windows/Android 运行期重载入口；不改变 SSE/策略/数据库契约。
