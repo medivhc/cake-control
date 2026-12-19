@@ -3,18 +3,19 @@
 **tun-cake/fwdstack 控制面（Go）。** 动态带宽策略、按应用分流规则、RTT 自适应
 autorate（含 CAKE ingress 模式补全）。数据面（tun-cake）+ 转发面（fwdstack）的统一 API。
 
-当前状态：**W-22 SSE `Last-Event-ID` 断点续传**。在 W-19 事件 SSE 与 W-21
-在线迁移基础上，补齐持久化事件流的断点续传：SSE 端点支持标准
-`Last-Event-ID` 请求头或 `?last_event_id=` 查询参数，只回放游标之后
-（`id > cursor`）的持久化事件（按 id 升序、受 `limit` 限制），非法游标返回
-`400 events.invalid_last_event_id`；`cakectl events --follow --last-event-id N`
-发送续传请求头。未持久化的实时总线事件仍不带 id，不能跨重连续传/去重。
-总覆盖率 76.62%（门槛 75%）。真实平台 FlowOwner、DNS 代理、`wintun`/Android
-`FromFD`、Windows pipe deadline 仍未实现；CRL/OCSP、按路径 RBAC 未实现；
+当前状态：**W-23 mTLS `tls_crl_file` 证书吊销**。在 W-18 远程 mTLS 与 W-20
+传输凭证热轮换基础上，补齐客户端证书 CRL 吊销：可选配置 `tls_crl_file`
+（PEM `X509 CRL`（可多个）或 DER），启动/重载时校验 CRL 由客户端 CA 签名且
+处于有效期；mTLS 握手拒绝被吊销或未被 CRL 覆盖的客户端证书，已建立连接的下
+一个 HTTP 请求按当前 CRL 复查并返回 `403 auth.client_revoked`；`SIGHUP` 可
+原子轮换 CRL 文件，失败保留旧状态。OCSP 自动查询仍未实现。总覆盖率
+76.76%（门槛 75%）。真实平台 FlowOwner、DNS 代理、`wintun`/Android
+`FromFD`、Windows pipe deadline 仍未实现；OCSP、按路径 RBAC 未实现；
 `fwdstack` 包转发未组装、`tun-cake` control socket 协议不兼容，G1 真实流量
 e2e 继续诚实标记 blocked（不伪造全绿）。设计基线见
 [docs/DESIGN.md](docs/DESIGN.md)，平台与 e2e 边界见
 [docs/PLATFORMS.md](docs/PLATFORMS.md)、
+[W-23 验收记录](docs/acceptance/w23-crl.md)、
 [W-22 验收记录](docs/acceptance/w22-sse-resume.md)、
 [W-21 验收记录](docs/acceptance/w21-migrate.md)、
 [W-20 验收记录](docs/acceptance/w20-reload.md)、
@@ -82,15 +83,17 @@ curl --unix-socket /tmp/cake-control/control.sock http://localhost/metrics
 go run ./cmd/cakectl --server http://127.0.0.1:8080 --token "$TOKEN" state
 
 # 远程 mTLS（服务端配置 listen + tls_cert_file/tls_key_file/
-# tls_client_ca_file/tls_allowed_clients；客户端证书须被 CA 信任且身份在 ACL 中）
+# tls_client_ca_file/tls_allowed_clients；可选 tls_crl_file 客户端证书 CRL；
+# 客户端证书须被 CA 信任、未被 CRL 吊销且身份在 ACL 中）
 go run ./cmd/cakectl --server https://control.example:8443 \
   --ca ca.pem --client-cert admin.crt --client-key admin.key state
 go run ./cmd/cakectl version
 ```
 
-修改 `config.yaml` 中的 `auth_token`/`tls_*`/`tls_allowed_clients` 后，向
-Linux daemon 发送 `SIGHUP` 即可原子热轮换传输凭证（无需重启）；`listen`、
-传输模式、DB/端点等结构性字段变更仍需重启。
+修改 `config.yaml` 中的 `auth_token`/`tls_*`（含 `tls_crl_file`）/
+`tls_allowed_clients` 后，向 Linux daemon 发送 `SIGHUP` 即可原子热轮换传输
+凭证（无需重启）；CRL 轮换后已建立连接的下一个 HTTP 请求即按新 CRL 复查。
+`listen`、传输模式、DB/端点等结构性字段变更仍需重启。
 
 
 ## 模块
@@ -121,6 +124,7 @@ Linux daemon 发送 `SIGHUP` 即可原子热轮换传输凭证（无需重启）
 - [工程规范](docs/ENGINEERING.md)
 - [平台支持](docs/PLATFORMS.md)
 - [HTTP API 与 CLI](docs/API.md)
+- [W-23 mTLS CRL 证书吊销验收记录](docs/acceptance/w23-crl.md)
 - [W-22 SSE Last-Event-ID 断点续传验收记录](docs/acceptance/w22-sse-resume.md)
 - [W-21 在线数据库迁移验收记录](docs/acceptance/w21-migrate.md)
 - [W-20 传输凭证热轮换验收记录](docs/acceptance/w20-reload.md)

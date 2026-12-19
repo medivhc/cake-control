@@ -1,4 +1,4 @@
-# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换 + W-21 在线数据库迁移 + W-22 SSE 断点续传）
+# 三平台支持（W-14 控制面平台集成 + W-15 e2e/CI/可观测性 + W-16 健康检查 + W-17 数据生命周期 + W-18 远程 mTLS + W-19 SSE 事件流 + W-20 传输凭证热轮换 + W-21 在线数据库迁移 + W-22 SSE 断点续传 + W-23 mTLS CRL 证书吊销）
 
 状态：W-14 已交付**控制面侧**平台集成：daemon/CLI 接线、本地认证、服务
 生命周期、配置加载与交叉构建；W-15 补齐 telemetry、Prometheus 指标、
@@ -14,7 +14,9 @@ handler/认证边界；W-20 补齐 TCP/mTLS 传输凭证（`auth_token`/TLS 证�
 结构性变更仍需重启）；W-21 补齐控制面在线数据库迁移端点与 `cakectl db
 migrate`（幂等前向迁移、进程内串行化、迁移后就绪校验与错误映射）；W-22
 补齐事件 SSE `Last-Event-ID` 断点续传（请求头/查询游标、SQLite 按 id 游标
-查询、非法游标 400 与 `cakectl events --last-event-id`）。
+查询、非法游标 400 与 `cakectl events --last-event-id`）；W-23 补齐 mTLS
+客户端证书 CRL 吊销（可选 `tls_crl_file` PEM/DER、签名/有效期校验、握手拒绝
+被吊销/未覆盖证书、现有连接下一请求复查与 SIGHUP 原子轮换）。
 **真实数据面平台适配与上游 G1 流量场景仍未实现/验证**（见下方
 “未实现/未验证”）。设计能力矩阵以 [DESIGN.md §9](DESIGN.md#9-平台集成w-14)
 为准，验收记录见 [acceptance/w14-platform.md](acceptance/w14-platform.md)、
@@ -24,8 +26,9 @@ migrate`（幂等前向迁移、进程内串行化、迁移后就绪校验与错
 [acceptance/w18-mtls.md](acceptance/w18-mtls.md)、
 [acceptance/w19-sse.md](acceptance/w19-sse.md)、
 [acceptance/w20-reload.md](acceptance/w20-reload.md)、
-[acceptance/w21-migrate.md](acceptance/w21-migrate.md) 与
-[acceptance/w22-sse-resume.md](acceptance/w22-sse-resume.md)。
+[acceptance/w21-migrate.md](acceptance/w21-migrate.md)、
+[acceptance/w22-sse-resume.md](acceptance/w22-sse-resume.md) 与
+[acceptance/w23-crl.md](acceptance/w23-crl.md)。
 
 ## 构建矩阵
 
@@ -60,7 +63,8 @@ Windows 端点由 `platform.DefaultPaths()` 给出，CLI/daemon 可通过 `--soc
 | 本地认证 | Unix socket 0600 + Accept 时 `SO_PEERCRED`（同 UID 或 root） | named pipe SDDL ACL（Administrators/LocalSystem/服务 SID） | 进程内调用，无 socket | `PeerAllowed(nil)`/TCP 恒拒绝 |
 | 显式 TCP 开发模式 | loopback + `auth_token` + `RequireBearer` | 同 | 同 | 非 loopback 未启用 mTLS 被拒绝 |
 | 远程 mTLS | TLS≥1.2 + 客户端证书链 + CN/DNS SAN ACL（+可选 Bearer）；`cakectl --server https --ca --client-cert --client-key` | 同（Go TLS） | 同（库/控制面 handler） | Linux 单测/端到端本地 TLS 验证；Windows/Android 仅交叉构建，未做远程网络真机验证 |
-| 传输凭证热轮换 | SIGHUP 原子热更新 TCP/mTLS `auth_token`/服务端证书/客户端 CA/ACL；失败保留旧凭证 | `server.ReloadableTransport` 代码共享，但未接入 Windows 服务重载入口（需重启） | 代码共享，未接入库重载入口（需重启） | 新 TLS 握手/后续请求生效；已建立 TLS 连接不强制断开 |
+| 传输凭证热轮换 | SIGHUP 原子热更新 TCP/mTLS `auth_token`/服务端证书/客户端 CA/CRL/ACL；失败保留旧凭证 | `server.ReloadableTransport` 代码共享，但未接入 Windows 服务重载入口（需重启） | 代码共享，未接入库重载入口（需重启） | 新 TLS 握手/后续请求生效；CRL 变更对现有连接下一请求生效；其他凭证轮换不强制断开连接 |
+| mTLS CRL 证书吊销（W-23） | 可选 `tls_crl_file`（PEM/DER），启动/重载校验签名与有效期，握手及每请求复查 CRL，`403 auth.client_revoked` | 代码共享（Go TLS/HTTP 实现），仅交叉构建，未接入服务重载入口 | 代码共享（库路径），仅交叉构建 | Linux loopback TLS 单测（真实握手、现有 keep-alive 连接、热重载）；Windows/Android 未做真机冒烟 |
 | 配置 | YAML/JSON，`Config.Load` | 同 | 由 `mobile.Start` 注入 | 见 `internal/config` |
 | 控制面 server | `control.Controller.Handler` + `server.Listen` | 同（named pipe listener） | 通过 Go handler | handler 在 httptest 可直接测；SSE 事件流（W-19）与 `Last-Event-ID` 断点续传（W-22）复用同一传输/认证，本地 socket/HTTP 单测覆盖 |
 | 在线数据库迁移 | `POST /v1/db/migrate` + `cakectl db migrate`（SQLite 前向迁移） | 同（处理逻辑与纯 Go SQLite 驱动共享） | 代码共享（嵌入式控制器启动时自动迁移；HTTP 端点经 Handler 可用） | 幂等/并发串行化/checksum 拒绝/就绪校验与错误映射单测；Linux 本地实测，Windows/Android 仅交叉构建，未做真机在线迁移冒烟 |
@@ -95,8 +99,10 @@ WantedBy=multi-user.target
 `NOTIFY_SOCKET` 存在时，daemon 在控制端点 listener 就绪后发送 `READY=1`，
 `SIGHUP` 发送 `RELOADING=1`/`READY=1`，关闭前发送 `STOPPING=1`。
 `SIGHUP` 热更新 `log_level` 与 TCP/mTLS 传输凭证（`auth_token`/`tls_*`/
-`tls_allowed_clients`）；其他运行时字段（监听地址/模式、`require_dataplane`、
-tick/retention 等）变更显式报错要求重启，重载失败保持旧配置/旧凭证。
+`tls_allowed_clients`，W-23 起含 `tls_crl_file`）；其他运行时字段（监听
+地址/模式、`require_dataplane`、tick/retention 等）变更显式报错要求重启，
+重载失败保持旧配置/旧凭证；CRL 轮换后现有连接的下一个 HTTP 请求即按新 CRL
+复查。
 
 ### Windows Service/named pipe 说明
 
@@ -171,16 +177,24 @@ tick/retention 等）变更显式报错要求重启，重载失败保持旧配�
 - **mTLS/远程模式**：W-18 已实现控制面侧 mTLS（证书链 + CN/DNS SAN ACL，
   可选叠加 Bearer）与 `cakectl` HTTPS 客户端参数；W-20 在 Linux daemon
   通过 SIGHUP 支持 `auth_token`/TLS 服务端证书/客户端 CA/ACL 原子热轮换
-  （新握手/后续请求生效，失败保留旧凭证，监听地址/模式切换仍需重启）。
-  Windows Service/Android 未接入各自的重载入口，运行期修改仍需重启；未实现
-  CRL/OCSP、按路径/动作 RBAC 或多租户；已建立 TLS 连接不会因热轮换被强制
-  断开。未在真实跨主机网络/Windows/Android 运行期验证，本机只做 Linux
+  （新握手/后续请求生效，失败保留旧凭证，监听地址/模式切换仍需重启）；
+  W-23 新增可选 `tls_crl_file` CRL 吊销（PEM/DER、签名与有效期校验、握手
+  拒绝被吊销/未覆盖证书、现有连接下一 HTTP 请求按当前 CRL 复查返回
+  `403 auth.client_revoked`、SIGHUP 原子轮换失败保留旧 CRL）。Windows
+  Service/Android 未接入各自的重载入口，运行期修改仍需重启；未实现 OCSP、
+  按路径/动作 RBAC 或多租户；除 CRL 复查外已建立 TLS 连接不会因热轮换被
+  强制断开。未在真实跨主机网络/Windows/Android 运行期验证，本机只做 Linux
   loopback TLS 测试与四目标交叉构建。
+- **CRL 边界**：`tls_crl_file` 仅使用本地文件，不自动从 CRL Distribution
+  Point 拉取/定时刷新，不实现 OCSP 或内置 CRL 签发；CRL 须在 `nextUpdate`
+  前人工更新并 SIGHUP/重启，否则过期后新握手与后续请求 fail-closed 拒绝。
+  CRL 只覆盖客户端证书；Windows/Android 未做真机 CRL 冒烟，仅四目标交叉
+  构建。
 - **G1 真实流量 e2e**：`fwdstack` 包转发未组装、`tun-cake` admin 协议不兼容，
   限速/autorate/分流/热更新/故障恢复真实流量断言尚未运行；当前只验证
   netns/veth/TUN 准备、真实 `tun-cake` 启动与 status、真实
   `cake-control` 控制面/指标冒烟。
-- **覆盖率目标**：当前总覆盖率约 76.62%，W-16 起 CI 门槛为总覆盖率 75%
+- **覆盖率目标**：当前总覆盖率约 76.76%，W-16 起 CI 门槛为总覆盖率 75%
   与 telemetry 85%；多个核心包（server/store/platform/tuncake 等）仍低于
   85%，未用排除文件或虚高阈值伪报达标。
 - **run-time 验证**：本环境为 Linux/amd64，只完成了交叉构建与 Linux

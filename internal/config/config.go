@@ -22,9 +22,12 @@ type Config struct {
 	AuthToken string `json:"auth_token" yaml:"auth_token"`
 	// TLSCertFile/TLSKeyFile/TLSClientCAFile 启用远程 mTLS（W-18）；
 	// TLSAllowedClients 是客户端证书 CommonName/DNS SAN 白名单（ACL）。
-	TLSCertFile       string   `json:"tls_cert_file" yaml:"tls_cert_file"`
-	TLSKeyFile        string   `json:"tls_key_file" yaml:"tls_key_file"`
-	TLSClientCAFile   string   `json:"tls_client_ca_file" yaml:"tls_client_ca_file"`
+	TLSCertFile     string `json:"tls_cert_file" yaml:"tls_cert_file"`
+	TLSKeyFile      string `json:"tls_key_file" yaml:"tls_key_file"`
+	TLSClientCAFile string `json:"tls_client_ca_file" yaml:"tls_client_ca_file"`
+	// TLSCRLFile 是可选的客户端证书吊销列表（PEM "X509 CRL" 或 DER，W-23）；
+	// 配置后 mTLS 握手与后续请求都会按当前 CRL 拒绝已吊销/过期/未覆盖的叶证书。
+	TLSCRLFile        string   `json:"tls_crl_file" yaml:"tls_crl_file"`
 	TLSAllowedClients []string `json:"tls_allowed_clients" yaml:"tls_allowed_clients"`
 	DataplaneSocket   string   `json:"dataplane_socket" yaml:"dataplane_socket"`
 	TickMS            int      `json:"tick_ms" yaml:"tick_ms"`
@@ -156,5 +159,6 @@ func (c Config) Validate() error {
 // TLSConfigured 表示配置中是否启用了 mTLS（任一 TLS 字段非空）。
 func (c Config) TLSConfigured() bool {
 	return strings.TrimSpace(c.TLSCertFile) != "" || strings.TrimSpace(c.TLSKeyFile) != "" ||
-		strings.TrimSpace(c.TLSClientCAFile) != "" || len(c.TLSAllowedClients) > 0
+		strings.TrimSpace(c.TLSClientCAFile) != "" || strings.TrimSpace(c.TLSCRLFile) != "" ||
+		len(c.TLSAllowedClients) > 0
 }

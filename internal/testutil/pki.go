@@ -70,8 +70,13 @@ func (p *TestPKI) IssueServer(hosts ...string) (certPEM, keyPEM []byte, err erro
 
 // IssueClient 签发客户端证书；commonName 与 dnsNames 用于 mTLS ACL 匹配。
 func (p *TestPKI) IssueClient(commonName string, dnsNames ...string) (certPEM, keyPEM []byte, err error) {
+	return p.IssueClientSerial(commonName, 3, dnsNames...)
+}
+
+// IssueClientSerial 签发指定序列号的客户端证书（W-23 CRL 测试）。
+func (p *TestPKI) IssueClientSerial(commonName string, serial int64, dnsNames ...string) (certPEM, keyPEM []byte, err error) {
 	tpl := &x509.Certificate{
-		SerialNumber: big.NewInt(3),
+		SerialNumber: big.NewInt(serial),
 		Subject:      pkix.Name{CommonName: commonName},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
@@ -80,6 +85,29 @@ func (p *TestPKI) IssueClient(commonName string, dnsNames ...string) (certPEM, k
 		DNSNames:     dnsNames,
 	}
 	return p.issue(tpl)
+}
+
+// IssueCRL 生成由测试 CA 签名的 X.509 CRL PEM（W-23 CRL 测试）。
+// revoked 为被吊销证书序列号列表；thisUpdate/nextUpdate 用于有效期场景。
+func (p *TestPKI) IssueCRL(revoked []*big.Int, thisUpdate, nextUpdate time.Time) ([]byte, error) {
+	entries := make([]x509.RevocationListEntry, 0, len(revoked))
+	for _, serial := range revoked {
+		entries = append(entries, x509.RevocationListEntry{
+			SerialNumber:   serial,
+			RevocationTime: thisUpdate,
+		})
+	}
+	tpl := &x509.RevocationList{
+		Number:                    big.NewInt(1),
+		ThisUpdate:                thisUpdate,
+		NextUpdate:                nextUpdate,
+		RevokedCertificateEntries: entries,
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, tpl, p.caCert, p.caKey)
+	if err != nil {
+		return nil, fmt.Errorf("testutil: create CRL: %w", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der}), nil
 }
 
 func (p *TestPKI) issue(tpl *x509.Certificate) (certPEM, keyPEM []byte, err error) {

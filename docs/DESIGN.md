@@ -12,7 +12,7 @@
 >   `cobalt_should_drop()`；
 > - RFC 8289（CoDel）、RFC 8290（FQ-CoDel）与 CoDel 原论文。
 >
-> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-22 实现以本文的接口、不变量
+> 本文是阶段 0 的设计基线。W-02 骨架、W-10..W-23 实现以本文的接口、不变量
 > 与验收口径为准。若实现时发现与 tun-cake / fwdstack 的真实语义冲突，以源码
 > 语义为准，并在进度中提出修订，不得静默改变契约。
 
@@ -1869,11 +1869,15 @@ trie 与 CIDR trie 只用于快速排除，不改变顺序。
   Bearer；mTLS 模式要求由 `tls_client_ca_file` 验证的客户端证书（最低
   TLS 1.2），并要求证书 Subject.CommonName 或任一 DNS SAN 精确命中
   `tls_allowed_clients` ACL；若同时配置 `auth_token` 则 Bearer 为额外因子。
-  不做 cookie/session。TCP/mTLS 模式下 TLS 证书/私钥/客户端 CA/ACL 与
-  `auth_token` 可通过 SIGHUP 原子热轮换（W-20）：先完整校验/加载新凭证再
-  一次性切换，失败保留旧凭证；变更在后续 TLS 握手/HTTP 请求生效，已建立
-  TLS 会话不强制断开；传输模式/监听地址等结构性变更仍需重启。不支持跳过
-  证书校验的开关；CRL/OCSP 与按路径 RBAC 未实现。
+  不做 cookie/session。TCP/mTLS 模式下 TLS 证书/私钥/客户端 CA/CRL/ACL 与
+  `auth_token` 可通过 SIGHUP 原子热轮换（W-20/W-23）：先完整校验/加载新凭证
+  再一次性切换，失败保留旧凭证；变更在后续 TLS 握手/HTTP 请求生效，已建立
+  TLS 会话不强制断开；传输模式/监听地址等结构性变更仍需重启。W-23 起可选
+  `tls_crl_file`（PEM `X509 CRL`（可多个）或 DER）提供客户端证书吊销：CRL
+  须由 `tls_client_ca_file` 中的 CA 签发且处于 `[thisUpdate, nextUpdate)`；
+  握手拒绝已吊销或未被 CRL 覆盖的客户端证书，已建立连接的下一个 HTTP 请求
+  按当前 CRL 复查失败返回 `403 auth.client_revoked`。不支持跳过证书校验的
+  开关；OCSP 与按路径 RBAC 未实现。
 - **限额**：请求体 ≤1MiB；规则 ≤10k；超时：读 5s、apply 5s、list 2s。
 - **幂等**：写请求支持 `Idempotency-Key`；并发写用 `If-Match:
   "<generation>"`（等价于 `expected_generation`）。
@@ -2035,8 +2039,11 @@ cakectl db migrate
   `server.Listen` 在 TLS 模式下强制 `RequireAndVerifyClientCert` +
   `VerifyConnection` 白名单校验；`cakectl` 仅通过 `--ca`/`--client-cert`/
   `--client-key` 建立 HTTPS，不提供跳过校验开关。W-20 的 SIGHUP 重载先完整
-  校验/加载新凭证再原子切换，失败保留旧状态；旧 TLS 连接不被强制断开，
-  吊销/撤销仍需重启或断连（无 CRL/OCSP）。
+  校验/加载新凭证再原子切换，失败保留旧状态；旧 TLS 连接不会因证书/CA/ACL
+  轮换被强制断开。W-23 起可选 `tls_crl_file` 提供 CRL 吊销：新握手拒绝被
+  吊销/未覆盖的客户端证书，已建立连接的下一个 HTTP 请求按当前 CRL 复查并
+  返回 `403 auth.client_revoked`；CRL 缺失/损坏/签名不符/不在有效期会使启动
+  或重载失败。不自动拉取 CRL 或查询 OCSP，运维须在 `nextUpdate` 前轮换。
 - 审计记录 actor/request_id/前后 hash；可选哈希链。
 
 ---
@@ -2167,7 +2174,7 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > `auth_token`/TLS 字段热重载显式 require restart。已有确定性测试覆盖
 > 允许/拒绝客户端、错误 CA、无证书、ACL 拒绝、组合 Bearer 与 CLI HTTPS；
 > 未实现在线证书热轮换/CRL/OCSP 与按路径 RBAC（在线证书/凭证热轮换已由
-> W-20 补齐）。G1 真实流量仍 blocked。
+> W-20 补齐，CRL 已由 W-23 补齐）。G1 真实流量仍 blocked。
 > 详见 [W-18 验收记录](acceptance/w18-mtls.md)。
 >
 > **W-19 事件 SSE 实时流（2026-12-19）**：`GET /v1/events?stream=1`（或
@@ -2182,9 +2189,9 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > 热更新；daemon `SIGHUP` 重新加载配置并接入 `Reload`，校验/加载失败保持
 > 旧凭证且不改 `d.cfg`。已覆盖明文 token 轮换、mTLS 证书/CA/ACL/可选 Bearer
 > 组合轮换、仅服务端证书/仅 ACL 轮换、失败回滚、监听地址/模式切换拒绝与
-> daemon 真实 TCP token 热重载。未实现 CRL/OCSP、按路径 RBAC；已建立 TLS
-> 连接不强制断开；Windows/Android 未接入运行期重载信号入口。详见
-> [W-20 验收记录](acceptance/w20-reload.md)。
+> daemon 真实 TCP token 热重载。W-20 时未实现 CRL/OCSP、按路径 RBAC（CRL
+> 已由 W-23 补齐）；已建立 TLS 连接不强制断开；Windows/Android 未接入运行期
+> 重载信号入口。详见 [W-20 验收记录](acceptance/w20-reload.md)。
 >
 > **W-21 在线数据库迁移（2026-12-19）**：`POST /v1/db/migrate` 与
 > `cakectl db migrate` 可在线幂等执行嵌入的前向迁移，返回
@@ -2205,6 +2212,19 @@ unavailable/requires_restart/error/rollback_ok/rollback_failed`，histogram
 > controller handler 接线与 CLI 请求头/参数校验。实时总线事件仍无 id，不
 > 可跨重连续传/去重；超过 limit 的断点只回放最早 limit 条。详见
 > [W-22 验收记录](acceptance/w22-sse-resume.md)。
+>
+> **W-23 mTLS CRL 证书吊销（2026-12-20）**：新增可选配置 `tls_crl_file`
+> （PEM `X509 CRL`（可多个）或 DER）。启动/重载时解析并校验 CRL 由
+> `tls_client_ca_file` 中的 CA 签名、issuer 匹配、当前时间在
+> `[thisUpdate, nextUpdate)` 且 `nextUpdate` 存在；按签发 CA 证书指纹索引
+> 避免同 Subject 的不同 CA 混淆覆盖范围。`VerifyConnection` 在证书链与 ACL
+> 之外拒绝被吊销或未被 CRL 覆盖的客户端叶证书；每个 HTTP 请求（含已建立
+> keep-alive 连接）按当前传输状态复查 `VerifiedChains`，失败返回 `403
+> auth.client_revoked`，使 SIGHUP 原子轮换 CRL 对现有连接下一请求生效，
+> 失败重载保留旧 CRL。已覆盖 PEM/DER CRL、吊销/未吊销/未覆盖 CA、过期/
+> 未生效/错误签名/损坏/缺失 CRL、现有连接吊销与解除、失败重载保持状态与
+> 配置/daemon 重载保护。OCSP、CRL 自动拉取/刷新、CRL 签发工具及多实例广播
+> 未实现。详见 [W-23 验收记录](acceptance/w23-crl.md)。
 
 ### 12.1 测试金字塔
 
@@ -2489,6 +2509,7 @@ W-02 验收自检：
 | W-20 | TCP/mTLS 传输凭证 SIGHUP 原子热轮换 | §10.1, §10.5, §12 | token/TLS 证书/CA/ACL 轮换、失败保持旧凭证、结构性变更拒绝确定性验证；不伪造 G1 |
 | W-21 | 在线数据库迁移端点与 `cakectl db migrate` | §5.2, §10.2, §10.4, §12 | 前向迁移幂等/并发串行化/checksum 拒绝/就绪与错误映射确定性验证；不伪造 G1 |
 | W-22 | SSE `Last-Event-ID` 断点续传与 `cakectl events --last-event-id` | §10.2, §10.4, §12 | 游标过滤/顺序/limit、非法游标拒绝、回退/错误分支、实时接续与 CLI 确定性验证；不伪造 G1 |
+| W-23 | mTLS 客户端证书 CRL 吊销（`tls_crl_file` + 请求级复查 + SIGHUP） | §10.1, §10.5, §12 | PEM/DER CRL、签名/有效期/未覆盖/吊销拒绝、现有连接拒绝与解除、失败重载保持状态确定性验证；不伪造 G1 |
 
 ---
 
